@@ -294,7 +294,16 @@ fn task_result<'a>(content: &'a str, child: &str) -> Option<TaskResult<'a>> {
 
 impl Transcript {
 	/// Append one observed step to this child's read-only transcript.
-	pub(crate) fn apply_step(&mut self, step: Step, parent: &str, child: &str) {
+	///
+	/// `last_delivery` is the entry and block where the current assignment
+	/// began.
+	pub(crate) fn apply_step(
+		&mut self,
+		step: Step,
+		parent: &str,
+		child: &str,
+		last_delivery: Option<(usize, usize)>,
+	) {
 		match step {
 			Step::PlannerResponse { step_index, created_at, content, tool_calls, .. } => {
 				let text = content.filter(|s| !s.trim().is_empty());
@@ -308,8 +317,11 @@ impl Transcript {
 				} else {
 					self.push(Entry::Turn(Box::new(Turn::new(TurnStatus::Done, created_at))))
 				};
+				let reply_start = last_delivery
+					.filter(|&(entry, _)| entry == turn)
+					.map_or(0, |(_, block)| block);
 				if let Some(text) = text {
-					self.agy_text(turn, text, false);
+					self.agy_text(turn, reply_start, text, false);
 				}
 				// GENERIC results occupy the next K indices, in call order.
 				for (offset, Call { name, mut args }) in tool_calls.into_iter().enumerate() {
@@ -332,7 +344,7 @@ impl Transcript {
 					tool.resolve();
 					self.place(tool, None, created_at);
 					if let Some(Value::String(text)) = message {
-						self.agy_text(turn, text, true);
+						self.agy_text(turn, reply_start, text, true);
 					}
 				}
 			},
@@ -389,11 +401,11 @@ impl Transcript {
 	}
 
 	/// A report can also be the planner's visible response on either side
-	/// of the send. Keep the delivery status, but show the prose only once.
-	fn agy_text(&mut self, index: usize, text: String, report: bool) {
+	/// of the send. Deduplicate the prose only within the current assignment.
+	fn agy_text(&mut self, index: usize, reply_start: usize, text: String, report: bool) {
 		self.update(index, |entry| {
 			let Entry::Turn(turn) = entry else { return };
-			let mut blocks = turn.blocks.iter().rev();
+			let mut blocks = turn.blocks[reply_start..].iter().rev();
 			let previous = if report {
 				blocks.find(|b| matches!(b, Block::Text(..)))
 			} else {
@@ -415,7 +427,7 @@ mod tests {
 	use super::*;
 
 	fn apply(t: &mut Transcript, step: Value) {
-		t.apply_step(serde_json::from_value(step).expect("log record"), "parent", "child");
+		t.apply_step(serde_json::from_value(step).expect("log record"), "parent", "child", None);
 	}
 
 	#[test]

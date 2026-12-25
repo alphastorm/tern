@@ -560,6 +560,67 @@ mod tests {
 		cache.child_nodes(t.observed().next().unwrap(), &context())
 	}
 
+	fn report(index: u64, text: &str) -> Step {
+		serde_json::from_value(json!({
+			"type":"PLANNER_RESPONSE", "step_index":index, "status":"DONE",
+			"created_at":"2026-01-02T03:04:05Z",
+			"tool_calls":[{"name":"send_message", "args":{
+				"Recipient":"\"parent\"", "Message":json!(text).to_string(),
+			}}],
+		}))
+		.unwrap()
+	}
+
+	fn repeat_across_follow_up(answer: fn(u64, &str) -> Step) {
+		let mut t = agy_parent();
+		let note = "Check once more.";
+		observe(&mut t, ToolStatus::Done, vec![answer(1, "Done.")]);
+		send(&mut t, "send", CHILD, "completed", note);
+		observe(&mut t, ToolStatus::Done, vec![
+			delivery(3, "parent", note, Some("send")),
+			answer(4, "Done."),
+		]);
+		let child = child_view(&t, &mut Main::child(t.observed().next().unwrap()));
+		assert_eq!(prose(&child), [
+			("omp.user", "Compare both labels."),
+			("omp.assistant", "Done."),
+			("omp.user", note),
+			("omp.assistant", "Done."),
+		]);
+		assert_eq!(t.subagents()[0].output, "Done.\n\nDone.");
+		assert_eq!(t.last_assistant_text().as_deref(), Some("I asked for a comparison."));
+	}
+
+	#[test]
+	fn agy_follow_up_repeat_keeps_identical_replies() {
+		repeat_across_follow_up(said);
+	}
+
+	#[test]
+	fn agy_follow_up_repeat_keeps_identical_reports() {
+		repeat_across_follow_up(report);
+	}
+
+	#[test]
+	fn agy_follow_up_repeat_still_deduplicates_reports_on_the_same_side() {
+		let mut t = agy_parent();
+		let note = "Check once more.";
+		send(&mut t, "send", CHILD, "completed", note);
+		observe(&mut t, ToolStatus::Done, vec![
+			said(1, "Ready."),
+			delivery(2, "parent", note, Some("send")),
+			report(3, "Done."),
+			report(5, "Done."),
+		]);
+		let child = child_view(&t, &mut Main::child(t.observed().next().unwrap()));
+		assert_eq!(prose(&child), [
+			("omp.user", "Compare both labels."),
+			("omp.assistant", "Ready."),
+			("omp.user", note),
+			("omp.assistant", "Done."),
+		]);
+	}
+
 	#[test]
 	fn agy_follow_ups_appear_once_between_the_childs_replies() {
 		let mut t = agy_parent();

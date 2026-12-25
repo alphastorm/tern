@@ -75,7 +75,10 @@ impl Deref for LocalLog {
 impl LocalLog {
 	fn step(&mut self, step: agy::Step, parent: &str, child: &str) {
 		let Some((index, call, text)) = step.delivered(parent) else {
-			self.transcript.apply_step(step, parent, child);
+			let last_delivery = self.deliveries.last().map(|d| (d.entry, d.block));
+			self
+				.transcript
+				.apply_step(step, parent, child, last_delivery);
 			return;
 		};
 		if self

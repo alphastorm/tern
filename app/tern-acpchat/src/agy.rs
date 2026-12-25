@@ -699,7 +699,7 @@ mod tests {
 		let update = poll(&mut store, root).remove(0);
 		let mut transcript = crate::transcript::Transcript::new();
 		for step in update.steps {
-			transcript.apply_step(step, PARENT, CHILD);
+			transcript.apply_step(step, PARENT, CHILD, None);
 		}
 		let input = transcript.tool("agy:2").unwrap().raw_input.clone();
 		assert_eq!(input, Some(serde_json::json!({"CommandLine": command})));
