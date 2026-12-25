@@ -46,10 +46,45 @@ pub enum Step {
 		error:   Option<Value>,
 	},
 	SystemMessage {
-		content: Option<String>,
+		step_index: Option<u64>,
+		content:    Option<String>,
+		/// The sending call, filled only by the observer from the delivery
+		/// receipt.
+		#[serde(skip)]
+		call:       Option<String>,
 	},
 	#[serde(other)]
 	Ignored,
+}
+
+impl Step {
+	/// The delivery time (truncated to seconds in the log) and exact payload of
+	/// a later message from the parent. The first message is the assignment.
+	pub(super) fn parent_message(&self, parent: &str) -> Option<(u64, &str)> {
+		let Self::SystemMessage { step_index: Some(index), content: Some(content), .. } = self else {
+			return None;
+		};
+		if *index == 0 {
+			return None;
+		}
+		let (_, message) = content.split_once("<SYSTEM_MESSAGE>\n[Message] ")?;
+		let (header, text) = message
+			.strip_suffix("\n</SYSTEM_MESSAGE>")?
+			.split_once(" content=")?;
+		let mut fields = header.split_ascii_whitespace();
+		let at = millis(fields.next()?.strip_prefix("timestamp=")?)? / 1000;
+		let sender = fields.next()?.strip_prefix("sender=")?;
+		(sender == parent && fields.next()?.starts_with("priority=") && fields.next().is_none())
+			.then_some((at, text))
+	}
+
+	/// An observed delivery, not an arbitrary system message from the log.
+	pub(crate) fn delivered(&self, parent: &str) -> Option<(u64, &str, &str)> {
+		let Self::SystemMessage { step_index: Some(index), call: Some(call), .. } = self else {
+			return None;
+		};
+		Some((*index, call, self.parent_message(parent)?.1))
+	}
 }
 
 /// Whether a child's log shows its work finished, which its summary can't
@@ -121,7 +156,7 @@ fn pictures<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
 		.collect())
 }
 
-fn timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+pub(super) fn timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 	let at = String::deserialize(d)?;
 	millis(&at).ok_or_else(|| D::Error::custom("not a time since 1970"))
 }
@@ -336,7 +371,7 @@ impl Transcript {
 					self.notice(Tone::Error, text);
 				}
 			},
-			Step::SystemMessage { content: Some(text) } => {
+			Step::SystemMessage { content: Some(text), .. } => {
 				if let Some(result) = task_result(&text, child) {
 					self.with_tool(&format!("agy:{}", result.index), |tool| {
 						if tool.name == "bash" && tool.status == ToolStatus::Running {
@@ -349,7 +384,7 @@ impl Transcript {
 					});
 				}
 			},
-			Step::SystemMessage { content: None } | Step::Ignored => {},
+			Step::SystemMessage { content: None, .. } | Step::Ignored => {},
 		}
 	}
 
