@@ -2277,11 +2277,17 @@ mod tests {
 		let (_, body) = header.split_once("-->").expect("end of template comment");
 		let legacy = format!("{before}{LEGACY_HEADER}{body}");
 		let without_keys = legacy.replace(BACKGROUND, "").replace(DATALESS, "");
+		let upgraded = upgrade_plist(&without_keys, true).expect("an older plist lacks both keys");
+		let options = stencil_xml::ParsingOptions { allow_dtd: true, ..Default::default() };
+		let strict = |text| stencil_xml::Document::parse_with_options(text, options).is_ok();
+		assert!(!strict(&without_keys), "launchd alone tolerated the old header");
+		assert!(strict(&upgraded), "{upgraded}");
 		let installed = Installed { user: true, state_dir: Some(PathBuf::from(state_dir)) };
 		for (case, text) in [
 			("current", current),
 			("legacy with both keys", legacy),
 			("legacy without either key", without_keys),
+			("legacy, upgraded", upgraded),
 		] {
 			assert_eq!(runs(&text).as_deref(), Some(exe), "{case}");
 			assert_eq!(installed_in(&text), installed, "{case}");
