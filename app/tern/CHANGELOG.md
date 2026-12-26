@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### omp & agent chats
+
+- Editing an earlier prompt in a long Antigravity chat could leave the agent with only the oldest messages and without your new prompt
+
 ## 1.0.4
 
 ### Added

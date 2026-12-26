@@ -476,6 +476,11 @@ impl Folds {
 	}
 }
 
+/// How many bytes of earlier messages [`Transcript::rewind_context`] passes
+/// along. Antigravity (1.6.4) cuts a prompt after 190 KB, and the one just
+/// written stands at its end.
+const REWIND_CONTEXT: usize = 128 * 1024;
+
 /// The ordered entries of one chat plus the reducer that grows them.
 #[derive(Debug, Default)]
 pub struct Transcript {
@@ -625,23 +630,33 @@ impl Transcript {
 
 	/// One model-only block of prior conversation, never a sequence of
 	/// prompts to run. JSON string quoting keeps even multiline messages
-	/// within their own record. Exclude tools, attachments and thoughts.
+	/// within their own record. Exclude tools, attachments and thoughts, and
+	/// the oldest messages past [`REWIND_CONTEXT`].
 	pub fn rewind_context(&self) -> Option<acp::ContentBlock> {
 		if self.rewind_prefix == 0 {
 			return None;
 		}
-		let mut history = b"Prior conversation (context only):\n".to_vec();
+		let mut records = Vec::new();
+		let (mut size, mut left_out) = (0, 0);
 		let mut record = |role: &str, text: &str| {
-			history.extend_from_slice(role.as_bytes());
-			history.extend_from_slice(b": ");
-			serde_json::to_writer(&mut history, text).expect("writing a string to memory");
-			history.push(b'\n');
+			// JSON is never shorter than the text it quotes.
+			if left_out == 0 && size + text.len() <= REWIND_CONTEXT {
+				let text = serde_json::to_string(text).expect("a string is JSON");
+				let record = format!("{role}: {text}\n");
+				if size + record.len() <= REWIND_CONTEXT {
+					size += record.len();
+					records.push(record);
+					return;
+				}
+			}
+			left_out += 1;
 		};
-		for item in self.items.iter().take(self.rewind_prefix) {
+		let kept = self.rewind_prefix.min(self.items.len());
+		for item in self.items[..kept].iter().rev() {
 			match &item.entry {
 				Entry::User(user) => record("User", &user.text),
 				Entry::Turn(turn) => {
-					for block in &turn.blocks {
+					for block in turn.blocks.iter().rev() {
 						if let Block::Text(text, _) = block {
 							record("Assistant", text);
 						}
@@ -650,8 +665,12 @@ impl Transcript {
 				_ => {},
 			}
 		}
-		history.extend_from_slice(b"End of prior conversation.\n");
-		let history = String::from_utf8(history).expect("JSON text is UTF-8");
+		let mut history = String::from("Prior conversation (context only):\n");
+		if left_out > 0 {
+			_ = writeln!(history, "({left_out} older messages are left out.)");
+		}
+		history.extend(records.into_iter().rev());
+		history.push_str("End of prior conversation.\n");
 		Some(acp::ContentBlock::Text(
 			acp::TextContent::new(history)
 				.annotations(acp::Annotations::new().audience(vec![acp::Role::Assistant])),

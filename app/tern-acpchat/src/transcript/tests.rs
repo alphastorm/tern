@@ -300,13 +300,44 @@ fn a_rewind_without_a_native_cut_carries_only_prior_dialogue_once() {
 		panic!("text context")
 	};
 	assert!(history.text.contains("first") && history.text.contains("reply"));
-	for excluded in ["private", "replace", "later"] {
+	for excluded in ["private", "replace", "later", "left out"] {
 		assert!(!history.text.contains(excluded));
 	}
 	t.submit("edited", 0, 4_000);
 	t.end_turn(done(), 4_100);
 	assert!(t.rewind_context().is_none());
 	assert_eq!(t.user_text(2), Some("edited"));
+}
+
+/// Antigravity drops what is past 190 KB of a prompt: the newest messages, and
+/// the prompt itself.
+#[test]
+fn a_rewind_of_a_long_chat_carries_its_newest_messages() {
+	let mut t = Transcript::new();
+	let filler = "\"quoted\"\n".repeat(60);
+	for n in 0..400 {
+		t.submit(format!("question {n}. {filler}"), 0, 1_000);
+		let text = format!("reply {n}. {filler}");
+		apply(
+			&mut t,
+			json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+			1_100,
+		);
+		t.end_turn(End::Response(json!({"stopReason":"end_turn"})), 1_200);
+	}
+	let entries = t.items().len();
+	t.start_session(entries);
+	let Some(acp::ContentBlock::Text(history)) = t.rewind_context() else {
+		panic!("text context")
+	};
+	let text = &history.text;
+	assert!(text.len() < 140_000, "{} bytes", text.len());
+	let at = |what: &str| text.find(what);
+	assert!(at("question 398.") < at("reply 398.") && at("reply 398.") < at("question 399."));
+	assert!(at("question 399.") < at("reply 399.") && at("question 398.").is_some());
+	assert!(at("question 0.").is_none());
+	let carried = text.matches("User: ").count() + text.matches("Assistant: ").count();
+	assert!(text.contains(&format!("({} older messages are left out.)", 800 - carried)));
 }
 
 #[test]
