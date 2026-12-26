@@ -176,8 +176,7 @@ public final class StencilActivity extends NativeActivity {
     /**
      * What the window's foot keeps clear of while the keyboard slides, in pixels; -1 once
      * it has landed. `rest` is what it will keep clear of then; -1 where the system has
-     * already laid the window out for that. Returns a running count of the places native
-     * code has drawn the window at.
+     * already laid the window out for that.
      */
     private static native void nativeKeyboardSlide(int foot, int rest);
 
@@ -328,7 +327,8 @@ public final class StencilActivity extends NativeActivity {
         private int room;
         // What the slide up under way leaves out of that inset. Gboard on Android 17,
         // reopened, slides in with a fraction of its inset (145 of 1044 px on a Pixel 10
-        // Pro) and has all of it only once it has landed.
+        // Pro) and has all of it only once it has landed. A floating keyboard has none,
+        // and nothing is missing.
         private int missing;
         private int patience;
 
@@ -362,7 +362,8 @@ public final class StencilActivity extends NativeActivity {
                 low = bounds.getLowerBound().bottom;
                 high = bounds.getUpperBound().bottom;
                 rising = insets.isVisible(WindowInsets.Type.ime());
-                if (rising && high < rest / 2 && room == decor.getHeight()) {
+                if (Build.VERSION.SDK_INT >= 37 && rising && high > 0 && high < rest / 2
+                        && room == decor.getHeight()) {
                     missing = rest - high;
                 }
                 time = 0;
