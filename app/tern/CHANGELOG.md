@@ -17,7 +17,7 @@ versions (`src/changelog.rs`).
 
 #### macOS
 
-- Opening Tern from the Dock during Restart to Update could open two copies of every window
+- Opening Tern from the Dock during Restart Tern or Restart to Update could open two copies of every window
 
 ## 1.0.4
 
