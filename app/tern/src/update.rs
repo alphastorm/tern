@@ -2671,7 +2671,15 @@ pub fn relaunch(why: Relaunch, windows: &[String], place: &Place) -> Result<(), 
 			e = stencil_i18n::Arg::display(&e)
 		)
 	})?;
+	#[cfg(target_os = "macos")]
+	let restart = (why == Relaunch::Update)
+		.then(|| bundle_restart::publish(Path::new(command.get_program()), windows))
+		.flatten();
 	command.spawn().map_err(|e| {
+		#[cfg(target_os = "macos")]
+		if let Some(path) = restart {
+			let _ = fs::remove_file(path);
+		}
 		stencil_i18n::tr!(
 			"core.update.couldn_t_start_tern_again_e",
 			e = stencil_i18n::Arg::display(&e)
@@ -2728,9 +2736,14 @@ pub fn restored_windows() -> Option<Vec<String>> {
 /// twice) would otherwise be replaced by as many windows; of those, the
 /// first to get here opens the window.
 ///
-/// False for a Tern nobody restarted. A claim that can't be made counts as
-/// won: a missing window is worse than a doubled one.
+/// On macOS opening the bundle while the restart starts can race it
+/// (`bundle_restart`). A claim that can't be made counts as won: a
+/// missing window is worse than a doubled one.
 pub fn superseded() -> bool {
+	#[cfg(target_os = "macos")]
+	if let Some(lost) = bundle_restart::superseded() {
+		return lost;
+	}
 	let Some(from) = RESTARTED_FROM.get() else {
 		return false;
 	};
@@ -2741,6 +2754,178 @@ pub fn superseded() -> bool {
 	// claim.
 	let key = from.map_or_else(|| String::from("legacy"), |pid| pid.to_string());
 	!claim_restart(&store.dir, &key, SystemTime::now()).unwrap_or(true)
+}
+
+/// Launch Services can't see a program started by path until it checks
+/// in. A Dock open during macOS's first scan of an update can thus start
+/// a second Tern, without the restart environment. Give either one the
+/// same window keys and the same claim before starting the first.
+#[cfg(target_os = "macos")]
+mod bundle_restart {
+	use std::os::unix::fs::MetadataExt as _;
+
+	use super::*;
+
+	/// Launch Services names a normal instance after the bundle and its
+	/// executable. A forced new instance (`open -n`) has an extra UUID.
+	/// Don't guess when the name doesn't match.
+	fn path(dir: &Path, exe: &Path, socket: &Path, service: Option<&str>) -> Option<PathBuf> {
+		let bundle = crate::firstrun::bundle_of(exe)?;
+		let app = fs::metadata(bundle).ok()?.ino();
+		let bin = fs::metadata(exe).ok()?.ino();
+		if let Some(service) = service
+			&& service != format!("application.so.stencil.tern.{app}.{bin}")
+		{
+			return None;
+		}
+		let daemon = stencil_hash::stable_hash(socket.as_os_str().as_encoded_bytes());
+		Some(dir.join(format!("restart-bundle-{app}-{bin}-{daemon:016x}")))
+	}
+
+	pub(super) fn publish(exe: &Path, windows: &[String]) -> Option<PathBuf> {
+		let dir = Store::open().ok()?.dir;
+		let path = path(&dir, exe, &crate::daemon::socket_path()?, None)?;
+		share(&path, std::process::id(), windows).ok()?;
+		Some(path)
+	}
+
+	fn share(path: &Path, from: u32, windows: &[String]) -> io::Result<()> {
+		let tmp = path.with_extension(from.to_string());
+		fs::write(&tmp, serde_json::to_vec(&(from, windows))?)?;
+		fs::rename(tmp, path)
+	}
+
+	enum Claim {
+		Taken,
+		Won(File, u32, Vec<String>),
+	}
+
+	/// The winner holds the file while it runs. A stale claim alone must
+	/// never turn away someone reopening Tern after a quit or a crash.
+	fn claim(path: &Path, from: Option<u32>, now: SystemTime) -> Option<Claim> {
+		let file = File::open(path).ok()?;
+		let published = file.metadata().ok()?.modified().ok()?;
+		if now.duration_since(published).ok()? >= CLAIM_FOR * 6 {
+			return None;
+		}
+		let (pid, windows): (u32, Vec<String>) = serde_json::from_reader(&file).ok()?;
+		if from.is_some_and(|other| other != pid) {
+			return None;
+		}
+		match file.try_lock() {
+			Ok(()) => {},
+			Err(fs::TryLockError::WouldBlock) => return Some(Claim::Taken),
+			Err(fs::TryLockError::Error(_)) => return None,
+		}
+		let dir = path.parent()?;
+		// An unlocked file with a claim made since publication means the
+		// winner has quit. A claim from a previous use of the pid doesn't.
+		if from.is_none()
+			&& let Ok(previous) = fs::metadata(dir.join(format!("restart-{pid}")))
+			&& previous.modified().ok()? >= published
+		{
+			return None;
+		}
+		if !claim_restart(dir, &pid.to_string(), now).ok()? {
+			return Some(Claim::Taken);
+		}
+		Some(Claim::Won(file, pid, windows))
+	}
+
+	pub(super) fn superseded() -> Option<bool> {
+		static CLAIM: OnceLock<File> = OnceLock::new();
+		let (from, service) = match RESTARTED_FROM.get() {
+			Some(Some(pid)) if RESTARTED.load(Ordering::Relaxed) => (Some(*pid), None),
+			None if std::env::args_os().nth(1).is_none() && !crate::view::world::typed() => {
+				(None, Some(std::env::var("XPC_SERVICE_NAME").ok()?))
+			},
+			_ => return None,
+		};
+		let path = path(
+			&Store::open().ok()?.dir,
+			&std::env::current_exe().ok()?,
+			&crate::daemon::socket_path()?,
+			service.as_deref(),
+		)?;
+		let Claim::Won(file, pid, windows) = claim(&path, from, SystemTime::now())? else {
+			return Some(true);
+		};
+		let _ = CLAIM.set(file);
+		if from.is_none() {
+			let _ = RESTARTED_FROM.set(Some(pid));
+			if !windows.is_empty() {
+				let _ = RESTARTED_WINDOWS.set(windows);
+			}
+			RESTARTED.store(true, Ordering::Relaxed);
+		}
+		Some(false)
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+
+		fn opens_once(first: Option<u32>, second: Option<u32>) {
+			let tmp = tempfile::tempdir().expect("tmp");
+			let path = tmp.path().join("restart-bundle");
+			let keys = [String::new(), String::from("7")];
+			File::create(tmp.path().join("restart-41"))
+				.and_then(|old| old.set_modified(UNIX_EPOCH))
+				.expect("old claim from a recycled pid");
+			share(&path, 41, &keys).expect("publish");
+			let now = SystemTime::now();
+			let Some(Claim::Won(owner, pid, windows)) = claim(&path, first, now) else {
+				panic!("the first launch ({first:?}) must restore the windows");
+			};
+			assert_eq!(pid, 41);
+			assert_eq!(windows, keys);
+			assert!(matches!(claim(&path, second, now), Some(Claim::Taken)));
+			// No claim on a restart from another process.
+			assert!(claim(&path, Some(42), now).is_none());
+			// As when the winner exits. Closing its file isn't enough here: a
+			// program another test is just starting still has it open.
+			owner.unlock().expect("unlock");
+			// Reopening after a crash, even straight away, is a fresh launch.
+			assert!(claim(&path, None, now).is_none());
+			assert!(claim(&path, None, now + CLAIM_FOR * 2).is_none());
+		}
+
+		#[test]
+		fn dock_open_wins_the_update_restart() {
+			opens_once(None, Some(41));
+		}
+
+		#[test]
+		fn update_restart_beats_the_dock_open() {
+			opens_once(Some(41), None);
+		}
+
+		#[test]
+		fn only_an_ordinary_open_of_the_updated_bundle_shares_its_restart() {
+			let tmp = tempfile::tempdir().expect("tmp");
+			let dir = tmp.path();
+			let bundle = dir.join("Tern.app");
+			let exe = bundle.join("Contents/MacOS/tern");
+			fs::create_dir_all(exe.parent().expect("folder")).expect("bundle");
+			fs::write(&exe, "update").expect("executable");
+			let service = format!(
+				"application.so.stencil.tern.{}.{}",
+				fs::metadata(&bundle).expect("app").ino(),
+				fs::metadata(&exe).expect("exe").ino()
+			);
+			let socket = dir.join("daemon.sock");
+			let restart = path(dir, &exe, &socket, None).expect("restart");
+			share(&restart, 41, &[]).expect("publish");
+			let open = |socket: &Path, name: &str| {
+				let path = path(dir, &exe, socket, Some(name))?;
+				claim(&path, None, SystemTime::now())
+			};
+			assert!(open(&socket, &format!("{service}.new-instance")).is_none());
+			assert!(open(&dir.join("other.sock"), &service).is_none());
+			assert!(claim(&restart, None, SystemTime::now() + CLAIM_FOR * 7).is_none());
+			assert!(matches!(open(&socket, &service), Some(Claim::Won(..))));
+		}
+	}
 }
 
 /// Waits, up to [`PREDECESSOR_EXIT`], for the Tern that restarted into this
