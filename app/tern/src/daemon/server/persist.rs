@@ -173,6 +173,11 @@ impl Daemon {
 		if !pane_due && !self.saves.layout_due(now) {
 			return;
 		}
+		// Coalesce before copying screens or consuming dirty flags and retired
+		// files. Only this loop sends saves, so a free slot stays free.
+		if self.saves.store.pending() {
+			return;
+		}
 		if self.windows.layouts.is_empty() {
 			if self.saves.release() {
 				let retire = std::mem::take(&mut self.saves.retire_snapshots);
@@ -699,19 +704,20 @@ impl Daemon {
 					let line = pane.command.as_deref();
 					self.filter_reopen(pane.pane, &pane.cwd, &pane.program, line, opening)
 				};
-				let relaunch = state::relaunch(&pane.program, &pane.args, handle, reopen, filter)
-					.or_else(|| {
-						pane
-							.exited
-							.is_none()
-							.then(|| state::rerun(&pane.program, &pane.args))
-							.flatten()
-					});
+				let relaunch =
+					state::relaunch(&pane.program, &pane.args, &pane.cwd, handle, reopen, filter)
+						.or_else(|| {
+							pane
+								.exited
+								.is_none()
+								.then(|| state::rerun(&pane.program, &pane.args))
+								.flatten()
+						});
 				let relaunched = relaunch.is_some();
 				let args = relaunch.unwrap_or_else(login);
 				let typed = (pane.cut_off || running)
 					.then(|| {
-						state::typed_reopen(&pane.program, &pane.args, handle, reopen, filter)
+						state::typed_reopen(&pane.program, &pane.args, &pane.cwd, handle, reopen, filter)
 							.or_else(|| state::typed_rerun(&pane.args, pane.command.as_deref()))
 					})
 					.flatten();
