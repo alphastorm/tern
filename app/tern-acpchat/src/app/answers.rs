@@ -132,10 +132,17 @@ impl App {
 							self.news.forget();
 							self.transcript.start_session(keep);
 							if self.transcript.has_rewind_dialogue() {
-								let text = stencil_i18n::tr!(
-									"app_answers.still_has_the_earlier_messages",
-									agent = self.name()
-								);
+								let text = if self.keeps_every_message() {
+									stencil_i18n::tr!(
+										"app_answers.still_has_the_earlier_messages",
+										agent = self.name()
+									)
+								} else {
+									stencil_i18n::tr!(
+										"app_answers.still_has_the_latest_messages",
+										agent = self.name()
+									)
+								};
 								// Editing the same prompt again can keep its notice.
 								let last = self.transcript.items().last().map(|item| &item.entry);
 								if !matches!(

@@ -494,13 +494,25 @@ impl App {
 	/// What goes ahead of `new` in a session that began without the messages
 	/// before it: all of them, for Antigravity as many as it reads along.
 	pub(super) fn earlier_messages(&self, new: &prompt::Prompt) -> Option<acp::ContentBlock> {
+		self
+			.transcript
+			.rewind_context(self.room_beside(new.text_len()))
+	}
+
+	/// Whether those are all of them, going by what the composer holds.
+	pub(super) fn keeps_every_message(&self) -> bool {
+		let room = self.room_beside(self.draft.composer.text.len());
+		self.transcript.rewind_context(room) == self.transcript.rewind_context(usize::MAX)
+	}
+
+	/// How many bytes of earlier messages go along with `new` bytes of text.
+	fn room_beside(&self, new: usize) -> usize {
 		let server = self.agent.init.as_ref().and_then(|i| i.agent_info.as_ref());
-		let room = if self.agy() || server.is_some_and(|info| info.name == ext::ANTIGRAVITY) {
-			agy::REWOUND_PROMPT.saturating_sub(new.text_len())
+		if self.agy() || server.is_some_and(|info| info.name == ext::ANTIGRAVITY) {
+			agy::REWOUND_PROMPT.saturating_sub(new)
 		} else {
 			usize::MAX
-		};
-		self.transcript.rewind_context(room)
+		}
 	}
 
 	/// Sends `prompt` as `session/prompt`.

@@ -2024,6 +2024,36 @@ fn an_agent_that_cannot_cut_shows_a_rewind_notice_only_after_the_replacement_ope
 }
 
 #[test]
+fn a_rewind_notice_says_when_the_oldest_messages_are_gone() {
+	// The notice after going back behind `lines` of text.
+	let notice = |init: Value, id: &str, lines: usize| {
+		let mut chat = Chat::with(init);
+		chat.app.launch.agent.id = id.to_owned();
+		let text = "soil, water, light\n".repeat(lines);
+		chat.app.transcript.submit(text, 0, 1_000);
+		let done = End::Response(json!({"stopReason": "end_turn"}));
+		chat.app.transcript.end_turn(done, 1_100);
+		chat.submit("second", Delivery::Interrupt);
+		chat.answer(Some("second"), Ok(json!({"stopReason": "end_turn"})));
+		rewind_to(&mut chat, "second");
+		chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s2"})));
+		assert_eq!(rewind_notices(&chat), 1);
+		match chat.app.transcript.items().last().map(|item| &item.entry) {
+			Some(Entry::Notice { text, .. }) => text.clone(),
+			other => panic!("no notice: {other:?}"),
+		}
+	};
+	let init = || json!({"protocolVersion": 1});
+	let every =
+		"Antigravity still has the earlier messages, but not their tool results or attachments";
+	let latest =
+		"Antigravity still has the latest messages, but not older ones, tool results or attachments";
+	assert_eq!(notice(init(), "agy", 10), every);
+	assert_eq!(notice(init(), "agy", 10_000), latest);
+	assert_eq!(notice(init(), "other", 10_000), every, "an agent that takes long prompts");
+}
+
+#[test]
 fn rewinding_to_the_first_prompt_shows_no_notice() {
 	let mut chat = rewind_chat(json!({"protocolVersion": 1}), false);
 	rewind_to(&mut chat, "first");
