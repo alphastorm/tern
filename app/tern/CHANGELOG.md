@@ -18,6 +18,7 @@ versions (`src/changelog.rs`).
 #### omp & agent chats
 
 - The chat gave no notice when a rewind kept earlier messages but left out tool results and attachments
+- Clicking a web address in inline code copied it instead of opening it
 
 ## 1.0.6
 
