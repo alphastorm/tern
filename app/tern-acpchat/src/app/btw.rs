@@ -2,18 +2,19 @@
 //!
 //! No agent takes one over ACP, so the chat does what Antigravity's own `/btw`
 //! does: it forks the open session (`session/fork`), gives the fork the
-//! session's settings, asks there and closes it. The open session never hears
-//! of the question. The note can't show sheets, so what the fork asks the user
-//! is declined.
+//! session's settings, asks there, then closes and deletes it. The open session
+//! never hears of the question. The note can't show sheets, so what the fork
+//! asks the user is declined.
 
 use serde_json::Value;
-use stencil_acp::{RpcError, acp};
+use stencil_acp::{RpcError, acp, launch::Spec};
 
 use super::{
 	App, Ui, params,
 	requests::{Pending, Scope, Waiting},
 };
 use crate::{
+	agy,
 	model::{AsideStatus, Tone, ToolStatus, assistant_only},
 	osc,
 	sessions::Index,
@@ -195,7 +196,7 @@ impl App {
 		};
 		run.fork = Some(fork.clone());
 		if run.ended {
-			self.close_session(fork);
+			self.discard_fork(fork);
 		}
 	}
 
@@ -239,8 +240,25 @@ impl App {
 			aside.call = None;
 		});
 		if let Some(fork) = fork {
-			self.close_session(fork);
+			self.discard_fork(fork);
 		}
+	}
+
+	/// Closes `fork`, whose side question ended, and deletes it: a closed
+	/// session stays on disk, with everything the chat had said by then.
+	fn discard_fork(&mut self, fork: acp::SessionId) {
+		self.close_session(fork.clone());
+		if let Some(spec) = self.deletes(&fork) {
+			agy::delete_copy(spec, &self.launch.cwd, &fork.0);
+		}
+	}
+
+	/// The agy to delete `fork` with, unless it can't or that is the open chat.
+	pub(super) fn deletes(&self, fork: &acp::SessionId) -> Option<&Spec> {
+		let info = self.agent.init.as_ref()?.agent_info.as_ref()?;
+		let can = self.agy() && agy::deletes_idle(&info.version);
+		let spec = self.agent.spec.as_ref()?;
+		(can && self.session.id.as_ref() != Some(fork)).then_some(spec)
 	}
 
 	/// Stops side question `note` if it runs.

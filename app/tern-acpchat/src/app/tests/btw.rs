@@ -118,6 +118,45 @@ fn a_side_question_is_answered_in_its_note_while_the_turn_goes_on() {
 	assert!(!chat.says("late"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_side_questions_copy_of_the_chat_is_deleted_once_it_ended() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	const FORK: &str = "00000000-0000-0000-0000-000000000001";
+	let dir = tempfile::tempdir().expect("a folder");
+	let program = dir.path().join("agy");
+	std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.ran\"\nexit 1\n")
+		.expect("an agy");
+	std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+	let with = |version: &str| {
+		let mut init = init();
+		init["agentInfo"]["version"] = json!(version);
+		let mut chat = Chat::with(init);
+		let args = vec!["acp".to_owned()];
+		chat.app.agent.spec =
+			Some(stencil_acp::launch::Spec { program: program.clone(), args, env: Vec::new() });
+		chat
+	};
+	let mut chat = with("1.6.7");
+	chat.ask_aside("why?", FORK);
+	chat.aside_reply(Step::Ask, Ok(json!({"stopReason": "end_turn"})));
+	let ran = || std::fs::read_to_string(dir.path().join("agy.ran")).unwrap_or_default();
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while ran().lines().count() < 4 {
+		assert!(Instant::now() < deadline, "the copy stayed: {:?}", ran());
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	assert_eq!(ran(), format!("conversations\nclean\n--yes\n{FORK}\n"));
+
+	let [fork, open] = [FORK, "s1"].map(acp::SessionId::new);
+	assert!(chat.app.deletes(&fork).is_some());
+	assert!(chat.app.deletes(&open).is_none(), "the chat itself");
+	assert!(with("1.6.6").app.deletes(&fork).is_none(), "one that may delete a chat in use");
+	chat.app.launch.agent.id = "claude".to_owned();
+	assert!(chat.app.deletes(&fork).is_none());
+}
+
 #[test]
 fn a_side_question_the_agent_cant_take_says_so_and_stays_out_of_the_chat() {
 	// An Antigravity from before it forked sessions.

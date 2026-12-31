@@ -5,13 +5,14 @@ use std::{
 	fs::File,
 	io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
 	path::{Component, Path, PathBuf},
+	process::Command,
 	time::Duration,
 };
 
 use flume::{Receiver, Sender};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use stencil_acp::{acp, registry};
+use stencil_acp::{acp, launch::Spec, registry};
 use stencil_encoding::hex;
 use stencil_hash::HashMap;
 use stencil_thread::{Builder, Qos, Wake};
@@ -522,6 +523,49 @@ fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> 
 	Ok(*offset < meta.len())
 }
 
+/// Whether `version` is a release no older than `least`.
+fn at_least(version: &str, least: (u32, u32, u32)) -> bool {
+	let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
+	let mut number = || parts.next()?.parse::<u32>().ok();
+	matches!((number(), number(), number()), (Some(a), Some(b), Some(c)) if (a, b, c) >= least)
+		&& parts.next().is_none()
+}
+
+/// Whether agy `version` deletes a session it is told to, but not one in use.
+pub fn deletes_idle(version: &str) -> bool {
+	at_least(version, (1, 6, 7))
+}
+
+/// The waits before each try to delete a session. agy's records can call its
+/// last turn running for a second after it ended.
+const DELETE_TRIES: [Duration; 4] =
+	[Duration::ZERO, Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15)];
+
+/// Deletes session `id`, the copy of a chat that a side question was asked in.
+/// agy's own `/btw` does so too, but ACP has no request for it.
+pub fn delete_copy(spec: &Spec, cwd: &Path, id: &str) {
+	if !uuid(id) {
+		return;
+	}
+	let args = ["conversations", "clean", "--yes", id];
+	let spec = Spec { args: args.map(str::to_owned).to_vec(), ..spec.clone() };
+	let cwd = cwd.to_owned();
+	stencil_os::io(Qos::Utility)
+		.spawn(async move { until_unknown(|| spec.command(&cwd), DELETE_TRIES).await });
+}
+
+/// Runs `delete` after each of `waits` until it fails, as it does once agy
+/// doesn't know the session any more: skipping one in use is a success too.
+async fn until_unknown(delete: impl Fn() -> Command, waits: [Duration; 4]) {
+	for wait in waits {
+		tokio::time::sleep(wait).await;
+		if quota::output(delete(), quota::TIMEOUT).await.is_none() {
+			return;
+		}
+	}
+	tracing::debug!("agy kept a side question's copy of the chat");
+}
+
 #[cfg(test)]
 mod tests {
 	use std::fs;
@@ -775,6 +819,23 @@ mod tests {
 		}
 		let input = transcript.tool("agy:2").unwrap().raw_input.clone();
 		assert_eq!(input, Some(serde_json::json!({"CommandLine": command})));
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn deleting_goes_on_until_agy_does_not_know_the_session() {
+		let tmp = tempfile::tempdir().unwrap();
+		// It skips the session, then deletes it: both times without an error.
+		let delete = || {
+			let mut command = Command::new("/bin/sh");
+			command
+				.current_dir(tmp.path())
+				.args(["-c", "echo run >> runs; [ $(wc -l < runs) -lt 3 ]"]);
+			command
+		};
+		until_unknown(delete, [Duration::ZERO; 4]).await;
+		let runs = fs::read_to_string(tmp.path().join("runs")).unwrap();
+		assert_eq!(runs.lines().count(), 3);
 	}
 
 	#[test]
