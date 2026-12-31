@@ -335,7 +335,12 @@ fn replayed_pictures(
 	let mut offset = 0;
 	loop {
 		let mut steps = Vec::new();
-		let more = tail(root, session, &mut offset, &mut steps)?;
+		let more = match tail(root, session, &mut offset, &mut steps) {
+			// A last line cut off, or being written just now: the read it is part
+			// of either has no result here or is one more than was replayed.
+			Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+			more => more?,
+		};
 		for step in steps {
 			owed.extend(step.reads().map(|(result, path)| (result, path.to_owned())));
 			if let Step::Generic { step_index, .. } = &step {
@@ -926,6 +931,11 @@ mod tests {
 				[got("b", "logo")]
 			);
 		}
+		// A last line that isn't finished changes nothing.
+		let log = looked(root, &before[..1]);
+		let mut log = File::options().append(true).open(log).unwrap();
+		std::io::Write::write_all(&mut log, b"{\"type\":\"PLANNER_RESP").unwrap();
+		assert_eq!(reopened(root, &[("a", "/draft.png")]), [got("a", "first")]);
 	}
 
 	#[test]
