@@ -977,12 +977,22 @@ impl App {
 	/// What a copy of Antigravity chat `id` starts on. The open chat can be on
 	/// another model and thinking level than the saved ones.
 	fn copied_selection(&self, id: &acp::SessionId) -> Option<Selection> {
-		let now = if self.session.id.as_ref() == Some(id) {
-			self.selection()
+		let saved = self.saved_mode(id);
+		if self.session.id.as_ref() != Some(id) {
+			return Some(Selection { mode: saved, ..self.saved_selection(id)? });
+		}
+		// After a refusal, a late answer or a pick in another pane, the composer
+		// can show another mode than the saved one. Neither may then raise the
+		// copy's.
+		let config = &self.transcript.session.config;
+		let shown = select_of(config, &acp::SessionConfigOptionCategory::Mode)
+			.map(|(_, mode)| mode.current_value.clone());
+		let mode = if saved.is_none() || saved == shown {
+			saved
 		} else {
-			self.saved_selection(id)
+			Some(acp::SessionConfigValueId::new("default"))
 		};
-		Some(Selection { mode: self.saved_mode(id), ..now? })
+		Some(Selection { mode, ..self.selection()? })
 	}
 
 	/// The mode the user last picked for Antigravity chat `id`, unless `--mode`
@@ -1334,7 +1344,9 @@ impl App {
 						previous = Some(old);
 					}
 					// Before agy answers: a chat that closes or is copied now
-					// must not come back in the mode the user just left.
+					// must not come back in the mode the user just left. Only here,
+					// as agy never changes the mode itself: 1.6.7 stays in Plan
+					// even once a plan is approved.
 					if agy && option.category == Some(Mode) {
 						Selection::save_mode(&self.launch.state_dir, &session, value);
 					}

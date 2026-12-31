@@ -460,6 +460,12 @@ fn a_chat_reopens_in_its_mode_before_the_next_prompt_runs() {
 	chat.reply(setting, Err(RpcError::new(-32603, "refused")));
 	assert_eq!(mode(&chat), "default");
 	assert_eq!(chat.prompted(1), ["next"]);
+	// A rewind of it doesn't ask again.
+	chat.app.new_session_with_prefix(0);
+	let mut opened = neon_in("high", "default");
+	opened["sessionId"] = json!("s9");
+	chat.reply(|p| matches!(p, Pending::New(..)), Ok(opened));
+	assert!(!chat.app.settling());
 }
 
 #[test]
@@ -562,6 +568,17 @@ fn a_mode_left_in_another_pane_does_not_come_back() {
 	cycle(&mut second);
 	settle(&mut second, Ok(neon_in("xhigh", "auto")));
 	assert_eq!(asked(state.path(), neon_in("high", "default")), ["xhigh"]);
+
+	// Nor does a mode picked there reach a copy of the chat that shows another.
+	second.app.local(&mut second.ui, "mode", "auto");
+	first.app.fork_session(acp::SessionId::new("s1"), None);
+	first.reply(|p| matches!(p, Pending::Fork(_)), Ok(json!({"sessionId": "s2"})));
+	first.reply(|p| matches!(p, Pending::Load(_)), Ok(neon_in("high", "auto")));
+	first.wire_until(|sent| {
+		sent
+			.iter()
+			.any(|sent| sent["params"]["sessionId"] == "s2" && sent["params"]["value"] == "default")
+	});
 }
 
 #[test]
