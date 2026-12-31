@@ -537,29 +537,42 @@ pub fn deletes_idle(version: &str) -> bool {
 }
 
 /// The waits before each try to delete a session. agy's records can call its
-/// last turn running for a second after it ended.
-const DELETE_TRIES: [Duration; 4] =
-	[Duration::ZERO, Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15)];
+/// last turn running for up to a second after it closed.
+const DELETE_TRIES: [Duration; 4] = if cfg!(test) {
+	[Duration::from_millis(20); 4]
+} else {
+	[Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15)]
+};
 
-/// Deletes session `id`, the copy of a chat that a side question was asked in.
-/// agy's own `/btw` does so too, but ACP has no request for it.
-pub fn delete_copy(spec: &Spec, cwd: &Path, id: &str) {
+/// Deletes session `id`, the closed copy of a chat that a side question was
+/// asked in. agy's own `/btw` does so too, but ACP has no request for it.
+pub fn delete_copy(spec: &Spec, home: &Path, id: &str) {
 	if !uuid(id) {
 		return;
 	}
-	let args = ["conversations", "clean", "--yes", id];
-	let spec = Spec { args: args.map(str::to_owned).to_vec(), ..spec.clone() };
-	let cwd = cwd.to_owned();
+	let mut saved = home.join(".gemini/antigravity-cli/conversations");
+	saved.push(format!("{id}.db"));
+	let spec = Spec {
+		program: spec.program.clone(),
+		args:    ["conversations", "clean", "--yes", id]
+			.map(str::to_owned)
+			.into(),
+		env:     spec.env.clone(),
+	};
+	// Not in the chat's folder, which can be gone by now.
+	let home = home.to_owned();
 	stencil_os::io(Qos::Utility)
-		.spawn(async move { until_unknown(|| spec.command(&cwd), DELETE_TRIES).await });
+		.spawn(async move { until_gone(&saved, || spec.command(&home), DELETE_TRIES).await });
 }
 
-/// Runs `delete` after each of `waits` until it fails, as it does once agy
-/// doesn't know the session any more: skipping one in use is a success too.
-async fn until_unknown(delete: impl Fn() -> Command, waits: [Duration; 4]) {
+/// Runs `delete` after each of `waits` until the session's file `saved` is
+/// gone. How a run ends doesn't tell: agy reports success when it skips a
+/// session in use, and a failed run can have left it.
+async fn until_gone(saved: &Path, delete: impl Fn() -> Command, waits: [Duration; 4]) {
 	for wait in waits {
 		tokio::time::sleep(wait).await;
-		if quota::output(delete(), quota::TIMEOUT).await.is_none() {
+		quota::output(delete(), quota::TIMEOUT).await;
+		if matches!(saved.try_exists(), Ok(false)) {
 			return;
 		}
 	}
@@ -823,17 +836,20 @@ mod tests {
 
 	#[cfg(unix)]
 	#[tokio::test]
-	async fn deleting_goes_on_until_agy_does_not_know_the_session() {
+	async fn deleting_goes_on_until_the_sessions_file_is_gone() {
 		let tmp = tempfile::tempdir().unwrap();
-		// It skips the session, then deletes it: both times without an error.
+		let saved = tmp.path().join("copy.db");
+		fs::write(&saved, "").unwrap();
+		// The first run fails, the second skips the session, the third deletes
+		// it.
+		let script = "echo run >> runs; case $(wc -l < runs) in *1) exit 1;; *3) rm copy.db;; esac";
 		let delete = || {
 			let mut command = Command::new("/bin/sh");
-			command
-				.current_dir(tmp.path())
-				.args(["-c", "echo run >> runs; [ $(wc -l < runs) -lt 3 ]"]);
+			command.current_dir(tmp.path()).args(["-c", script]);
 			command
 		};
-		until_unknown(delete, [Duration::ZERO; 4]).await;
+		until_gone(&saved, delete, [Duration::ZERO; 4]).await;
+		assert!(!saved.exists());
 		let runs = fs::read_to_string(tmp.path().join("runs")).unwrap();
 		assert_eq!(runs.lines().count(), 3);
 	}

@@ -7,7 +7,7 @@
 //! asks the user is declined.
 
 use serde_json::Value;
-use stencil_acp::{RpcError, acp, launch::Spec};
+use stencil_acp::{RpcError, acp};
 
 use super::{
 	App, Ui, params,
@@ -39,6 +39,8 @@ pub(super) enum Step {
 	Configure,
 	/// `session/prompt`.
 	Ask,
+	/// `session/close`, once the question ended.
+	Close,
 }
 
 /// A side question asked in this chat. Kept once it ended: what its fork
@@ -46,6 +48,8 @@ pub(super) enum Step {
 pub(super) struct Run {
 	/// Its note's entry id.
 	note:       u64,
+	/// The session it is about.
+	chat:       acp::SessionId,
 	/// The fork, once made.
 	fork:       Option<acp::SessionId>,
 	/// The prompt, until it is sent.
@@ -124,6 +128,7 @@ impl App {
 		let note = self.transcript.push_aside(question.to_owned());
 		self.asides.push(Run {
 			note,
+			chat: session.clone(),
 			fork: None,
 			prompt: built.blocks,
 			configured: Vec::new(),
@@ -158,6 +163,10 @@ impl App {
 				self.end_aside(note, status);
 				Ok(None)
 			},
+			Step::Close => {
+				self.delete_fork(note);
+				Ok(None)
+			},
 		};
 		match next {
 			Ok(Some(config)) => self.advance_aside(note, &config),
@@ -175,7 +184,7 @@ impl App {
 				"app_btw.unavailable",
 				reason = err.message.as_str()
 			)),
-			Step::Configure | Step::Ask => AsideStatus::Failed(err.message),
+			Step::Configure | Step::Ask | Step::Close => AsideStatus::Failed(err.message),
 		};
 		self.end_aside(note, status);
 	}
@@ -196,7 +205,7 @@ impl App {
 		};
 		run.fork = Some(fork.clone());
 		if run.ended {
-			self.discard_fork(fork);
+			self.close_session(fork, Pending::Aside { note, step: Step::Close });
 		}
 	}
 
@@ -240,25 +249,25 @@ impl App {
 			aside.call = None;
 		});
 		if let Some(fork) = fork {
-			self.discard_fork(fork);
+			self.close_session(fork, Pending::Aside { note, step: Step::Close });
 		}
 	}
 
-	/// Closes `fork`, whose side question ended, and deletes it: a closed
-	/// session stays on disk, with everything the chat had said by then.
-	fn discard_fork(&mut self, fork: acp::SessionId) {
-		self.close_session(fork.clone());
-		if let Some(spec) = self.deletes(&fork) {
-			agy::delete_copy(spec, &self.launch.cwd, &fork.0);
+	/// Deletes side question `note`'s fork, now closed: agy keeps it on disk,
+	/// with all the chat had said by then. Never the chat itself, and only by
+	/// Tern's own agy entry: another command may just call itself Antigravity.
+	fn delete_fork(&self, note: u64) {
+		let run = self.asides.iter().find(|run| run.note == note);
+		let fork = run.and_then(|run| run.fork.as_ref().filter(|fork| **fork != run.chat));
+		let init = self.agent.init.as_ref();
+		if let Some(fork) = fork
+			&& let Some(info) = init.and_then(|init| init.agent_info.as_ref())
+			&& self.agy()
+			&& agy::deletes_idle(&info.version)
+			&& let (Some(spec), Some(home)) = (&self.agent.spec, &self.home)
+		{
+			agy::delete_copy(spec, home, &fork.0);
 		}
-	}
-
-	/// The agy to delete `fork` with, unless it can't or that is the open chat.
-	pub(super) fn deletes(&self, fork: &acp::SessionId) -> Option<&Spec> {
-		let info = self.agent.init.as_ref()?.agent_info.as_ref()?;
-		let can = self.agy() && agy::deletes_idle(&info.version);
-		let spec = self.agent.spec.as_ref()?;
-		(can && self.session.id.as_ref() != Some(fork)).then_some(spec)
 	}
 
 	/// Stops side question `note` if it runs.
