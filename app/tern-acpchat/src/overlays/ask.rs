@@ -833,7 +833,9 @@ impl Ask {
 		let answered = field.chosen.is_some() || !field.picked.is_empty();
 		let next = (self.at + 1..self.fields.len()).find(|&i| {
 			let f = &self.fields[i];
-			!(answered && f.other && f.companion.as_ref() == Some(&field.name))
+			let other = f.other && f.companion.as_ref() == Some(&field.name);
+			// For omp, nothing checked is an answer as well.
+			!(other && (answered || f.name.ends_with(OTHER_SUFFIX)))
 		});
 		if let Some(next) = next {
 			self.at = next;
@@ -1457,6 +1459,14 @@ mod tests {
 		let mut ask = omp_ask(Some(json!({"type": "string"})));
 		assert!(matches!(ask.key_press(&Key::named("enter")), Step::Stay));
 		assert_eq!(ask.fields[ask.at].name, "more", "the next question, not the Other answer");
+
+		// Nothing checked is an answer too.
+		let mut ask = form(json!({"type": "object", "properties": {
+			"langs": {"type": "array", "title": "Which ones?",
+				"items": {"type": "string", "enum": ["rust", "go"]}},
+			"langs__other": {"type": "string", "title": "Which ones? — Other"},
+		}}));
+		assert_eq!(accepted(ask.key_press(&Key::named("enter"))), json!({}));
 	}
 
 	#[test]

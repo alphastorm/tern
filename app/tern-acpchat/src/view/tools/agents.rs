@@ -3,7 +3,7 @@
 //! `ask` (`AskUserQuestion`), `plan_mode` (`ExitPlanMode`, `EnterPlanMode`,
 //! Codex plan review, Cursor's `cursor/create_plan`), `skill`,
 //! `agent_control` (`SendMessage`/`TaskStop`/`ListAgents`/`Monitor`,
-//! Antigravity's `send_message`/`manage_subagents`),
+//! Antigravity's `send_message`/`manage_subagents`/`swarm`/`post_message`),
 //! `review` (Codex guardian) and `compaction`. A native subagent
 //! (`subagent_spawned`) is a synthetic `task` call (`rawInput {name,
 //! prompt}`, titled by its name) drawn as Claude's agent card.
@@ -963,7 +963,8 @@ pub(super) fn skill(tool: &Tool, _cx: &Cx<'_>) -> Card {
 
 /// Messages to and control of running agents (Claude `SendMessage`,
 /// `TaskStop`, `ListAgents`, `Monitor`; Antigravity's `send_message`
-/// `{Recipient, Message}` and `manage_subagents {Action, ConversationIds}`):
+/// `{Recipient, Message}`, `manage_subagents {Action, ConversationIds}`,
+/// `swarm {action, …}` and `post_message {text}`, on its agents' board):
 /// a titled head with the recipient, task or description as target; the
 /// message as Markdown, the result as a note (`ListAgents`: Markdown), or a
 /// JSON tree when it is structured; inline without a body. Antigravity names
@@ -2121,6 +2122,17 @@ mod tests {
 		}
 		assert!(texts_in(tool(&nodes, "post")).contains("@all Done."));
 		assert!(!texts_in(tool(&nodes, "post")).contains("status"), "only that it was done");
+		// Other agents' tools of those names.
+		apply(&mut t, &[
+			call("slack", "post_message", json!({"channel":"#ops","text":"Done."})),
+			call("docker", "swarm", json!({"command":"ls","stack":"web"})),
+		]);
+		let nodes = render(&t);
+		for id in ["slack", "docker"] {
+			let card = tool(&nodes, id);
+			assert_eq!(s(card, "role"), Some("omp.tool.tool"), "{id}");
+			assert!(!card.child_nodes().is_empty(), "{id}: its result");
+		}
 		apply(&mut t, &[
 			json!({"sessionUpdate":"tool_call_update","toolCallId":"post","status":"failed",
 			"content":[{"type":"content","content":{"type":"text","text":"Board is closed"}}]}),

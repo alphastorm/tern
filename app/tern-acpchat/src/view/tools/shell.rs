@@ -218,7 +218,8 @@ pub(super) fn bash(tool: &Tool, cx: &Cx<'_>) -> Card {
 /// `write_stdin` is `Proc stdin` over the process's command and log; Claude's
 /// `KillShell` / `KillBash` is `Proc kill` · the shell id; `BashOutput` /
 /// `TaskOutput` is `Proc` · the job id with its state, the job row and its
-/// log (`omp.tool.proc.log`, following while the job runs).
+/// log (`omp.tool.proc.log`, following while the job runs). Antigravity's
+/// `schedule` is a timer.
 pub(super) fn proc(tool: &Tool, cx: &Cx<'_>) -> Card {
 	match tool
 		.given
@@ -257,7 +258,7 @@ fn stdin(tool: &Tool, cx: &Cx<'_>) -> Card {
 }
 
 /// Antigravity's `schedule`: when it goes off, or how often, and what it then
-/// tells the agent.
+/// tells the agent. Its result only says that it was set.
 fn timer(tool: &Tool) -> Card {
 	let mut card = Card::new(stencil_i18n::tr!("view_tools_shell.timer").into_owned(), "text");
 	card.target = input_value(tool, "DurationSeconds")
