@@ -6,7 +6,10 @@
 use std::path::PathBuf;
 
 use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{
+	Deserialize, Deserializer,
+	de::{DeserializeOwned, Error},
+};
 use serde_json::{Map, Value, json};
 use stencil_acp::acp;
 
@@ -137,12 +140,18 @@ impl Progress {
 #[derive(Debug, Default, Deserialize)]
 pub struct Request {
 	/// The model's id with its thinking level (`gemini-4-neon-high`).
-	#[serde(default)]
+	#[serde(default, deserialize_with = "usable")]
 	pub model:         String,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "usable")]
 	input_tokens:      u64,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "usable")]
 	cache_read_tokens: u64,
+}
+
+/// What a step says of its request is only for show: a value of another type
+/// must not cost the step.
+fn usable<'de, D: Deserializer<'de>, T: Default + DeserializeOwned>(d: D) -> Result<T, D::Error> {
+	Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
 }
 
 impl Request {

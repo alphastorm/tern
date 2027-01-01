@@ -1,10 +1,11 @@
 //! Child transcripts on the host's agent tray. A card opens
 //! the full conversation directly; the ACP session stays on the parent.
 
-use std::{cmp::Reverse, fmt::Write as _};
+use std::{borrow::Cow, cmp::Reverse, fmt::Write as _};
 
 use serde_json::Value;
 use stencil_acp::ext::legacy;
+use stencil_markdown::{self as markdown, Block};
 use tern_sdk::ui::{self, Actions, Node};
 
 use super::{compact, dock::Action};
@@ -25,7 +26,7 @@ const DONE: &str = "done";
 pub(super) struct Chat<'a> {
 	/// The models its agent lists, one for each thinking level.
 	pub models: &'a [legacy::Model],
-	/// The name of the one in use.
+	/// The id of the one in use.
 	pub model:  &'a str,
 	/// The size of that one's context.
 	pub window: Option<u64>,
@@ -33,17 +34,24 @@ pub(super) struct Chat<'a> {
 
 /// The host owns selection and folds the finished tray down to dots.
 pub(super) fn node(transcript: &Transcript, chat: Chat<'_>, now: u64) -> Node<Msg> {
-	let over = |a: &Observed<'_>| matches!(a.tool.status, ToolStatus::Done | ToolStatus::Cancelled);
-	let (mut finished, mut agents): (Vec<_>, Vec<_>) = transcript.observed().partition(over);
+	let (mut finished, mut stopped, mut agents) = (Vec::new(), Vec::new(), Vec::new());
+	for agent in transcript.observed() {
+		let cards = match agent.tool.status {
+			ToolStatus::Done => &mut finished,
+			ToolStatus::Cancelled => &mut stopped,
+			_ => &mut agents,
+		};
+		cards.push(agent);
+	}
 	let quiet = agents.is_empty();
 	agents.sort_by_key(|a| a.tool.status != ToolStatus::Error);
 	let done = if finished.len() > FINISHED_CARDS {
 		Some(done_card(std::mem::take(&mut finished)))
 	} else {
-		finished.sort_by_key(|a| a.tool.status != ToolStatus::Done);
 		agents.append(&mut finished);
 		None
 	};
+	let card = |a| card(a, chat, now);
 	ui::col()
 		.key("tray")
 		.role("omp.tray")
@@ -58,7 +66,13 @@ pub(super) fn node(transcript: &Transcript, chat: Chat<'_>, now: u64) -> Node<Ms
 			})
 		})
 		.on_action_with("tray.peek", |_| Msg::Dock(Action::Agents))
-		.children(agents.into_iter().map(|a| card(a, chat, now)).chain(done))
+		.children(
+			agents
+				.into_iter()
+				.map(card)
+				.chain(done)
+				.chain(stopped.into_iter().map(card)),
+		)
 		.into()
 }
 
@@ -202,9 +216,10 @@ fn card(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
 	if !model.is_empty() {
 		let used = request.map_or(0, agy::Request::context);
 		// How much fits is only known of the chat's own model.
-		let window = chat
-			.window
-			.filter(|size| *size > 0 && model.split(" · ").next() == Some(chat.model));
+		let own = agy::base(chat.models, chat.model);
+		let window = chat.window.filter(|size| {
+			*size > 0 && request.is_some_and(|request| agy::base(chat.models, &request.model) == own)
+		});
 		let mut meta = ui::row()
 			.key("meta")
 			.role("omp.tray.meta")
@@ -281,64 +296,21 @@ pub(super) fn header(agent: Observed<'_>) -> Node<Msg> {
 		.into()
 }
 
-/// `line` without Markdown's marks for items, headings, code and strong text,
-/// its links as their labels: the card draws one plain line, where a file's
-/// whole URL would hide the rest.
+/// Markdown `line` as the plain text that a card's one line has room for: a
+/// link's URL would hide the rest.
 fn plain(line: &str) -> String {
-	let line = line.trim();
-	let mark = |mark: &str| {
-		matches!(mark, "-" | "*" | "+") || !mark.is_empty() && mark.bytes().all(|b| b == b'#')
-	};
-	let mut text = match line.split_once(' ') {
-		Some((first, text)) if mark(first) => text,
-		_ => line,
-	};
-	let mut out = String::with_capacity(text.len());
-	let (mut code, mut strong) = (false, false);
-	while let Some(c) = text.chars().next() {
-		let rest = &text[c.len_utf8()..];
-		if c == '`' && (code || rest.contains('`')) {
-			code = !code;
-			text = rest;
-		} else if !code
-			&& let Some(rest) = text.strip_prefix("**")
-			&& (strong || rest.contains("**"))
-		{
-			strong = !strong;
-			text = rest;
-		} else if c == '['
-			&& !code
-			&& let Some((label, rest)) = link(rest)
-		{
-			out.push_str(&plain(label));
-			text = rest;
-		} else {
-			out.push(c);
-			text = rest;
-		}
+	fn text<'a>(blocks: &[Block<'a>]) -> Option<Cow<'a, str>> {
+		blocks.iter().find_map(|block| match block {
+			Block::Heading { content, .. } | Block::Paragraph(content) => {
+				Some(markdown::plain(content))
+			},
+			Block::List { items, .. } => items.iter().find_map(|item| text(&item.blocks)),
+			Block::Quote(blocks) => text(blocks),
+			_ => None,
+		})
 	}
-	out
-}
-
-/// The label of the link that `text` goes on with after its `[`, and what
-/// follows it.
-fn link(text: &str) -> Option<(&str, &str)> {
-	let (label, rest) = text.split_once("](")?;
-	if label.contains(['[', ']']) {
-		return None;
-	}
-	// A destination can have pairs of parentheses.
-	let mut open = 0;
-	let end = rest.bytes().position(|b| {
-		match b {
-			b'(' => open += 1,
-			b')' if open == 0 => return true,
-			b')' => open -= 1,
-			_ => {},
-		}
-		false
-	})?;
-	Some((label, &rest[end + 1..]))
+	let parsed = markdown::parse(line, &markdown::Options::default());
+	text(&parsed.blocks).map_or_else(|| line.to_owned(), Cow::into_owned)
 }
 
 #[cfg(test)]
@@ -369,6 +341,7 @@ mod tests {
 		assert!(t.agy_launch("one").is_some());
 		t.observe("parent", update, 1_500);
 		let models = [
+			("gemini-4-neon-high", "Gemini Neon (High)"),
 			("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
 			("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
 		]
@@ -377,20 +350,26 @@ mod tests {
 			name:        name.to_owned(),
 			description: None,
 		});
-		let chat = Chat { models: &models, model: "Gemini Neon", window: Some(1_048_576) };
-		let tray = node(&t, chat, 2_000);
-		let mut texts = Vec::new();
-		let mut rest = vec![&tray];
-		while let Some(node) = rest.pop() {
-			let prop = |name: &str| node.props().get(name).and_then(Value::as_str);
-			if let (Some(key), Some(text)) = (prop("key"), prop("text")) {
-				texts.push((key.to_owned(), text.to_owned()));
+		let texts = |model: &str| {
+			let chat = Chat { models: &models, model, window: Some(1_048_576) };
+			let tray = node(&t, chat, 2_000);
+			let mut texts = Vec::new();
+			let mut rest = vec![&tray];
+			while let Some(node) = rest.pop() {
+				let prop = |name: &str| node.props().get(name).and_then(Value::as_str);
+				if let (Some(key), Some(text)) = (prop("key"), prop("text")) {
+					texts.push((key.to_owned(), text.to_owned()));
+				}
+				rest.extend(node.child_nodes());
 			}
-			rest.extend(node.child_nodes());
-		}
-		texts.retain(|(key, _)| matches!(key.as_str(), "doing" | "model" | "stats"));
-		texts.sort();
-		texts
+			texts.retain(|(key, _)| matches!(key.as_str(), "doing" | "model" | "stats"));
+			texts.sort();
+			texts
+		};
+		// A session's model goes by an id with its level or without.
+		let shown = texts("gemini-4-neon");
+		assert_eq!(shown, texts("gemini-4-neon-high"));
+		shown
 	}
 
 	#[test]
@@ -403,34 +382,31 @@ mod tests {
 			("`2**10` is **1,024**", "2**10 is 1,024"),
 			("2 ** 10", "2 ** 10"),
 			("a[0] and [b]", "a[0] and [b]"),
+			("1. Fixed _parser_", "Fixed parser"),
+			("> See [a [nested] label](file:///docs/a.md)", "See a [nested] label"),
 		] {
 			assert_eq!(super::plain(line), plain);
 		}
 	}
 
-	/// The cards of a chat whose subagents, named by their calls, took this
-	/// long; 0 for one that still runs.
-	fn cards(took: &[(&str, u64)]) -> Vec<(String, String)> {
+	/// The cards of a chat whose subagents, named by their calls, got to this
+	/// state after so long.
+	fn cards(agents: &[(&str, ToolStatus, u64)]) -> Vec<(String, String)> {
 		let mut t = Transcript::new();
 		t.submit("go", 0, 1_000);
-		for (call, took) in took {
-			for status in ["in_progress", "completed"] {
-				let update = json!({"sessionUpdate": "tool_call", "toolCallId": call, "status": status,
+		for (call, status, took) in agents {
+			for launch in ["in_progress", "completed"] {
+				let update = json!({"sessionUpdate": "tool_call", "toolCallId": call, "status": launch,
 					"title": "Run invoke_subagent", "name": "invoke_subagent",
 					"rawInput": {"Role": call, "Prompt": "Check it"}});
 				t.apply(serde_json::from_value(update).expect("an update"), 1_000, &mut |_, _| None);
 			}
 			assert!(t.agy_launch(call).is_some());
-			let status = if *took == 0 {
-				ToolStatus::Running
-			} else {
-				ToolStatus::Done
-			};
 			let update = agy::Update {
-				call: (*call).to_owned(),
+				call:    (*call).to_owned(),
 				session: format!("child-{call}"),
-				status,
-				steps: Vec::new(),
+				status:  *status,
+				steps:   Vec::new(),
 			};
 			t.observe("parent", update, 1_000 + took);
 		}
@@ -446,23 +422,30 @@ mod tests {
 
 	#[test]
 	fn finished_subagents_share_a_card_once_there_are_more_than_three() {
-		let few = cards(&[("a", 5_000), ("b", 9_000), ("c", 7_000), ("run", 0)]);
-		assert_eq!(
-			few.iter()
-				.map(|(name, _)| name.as_str())
-				.collect::<Vec<_>>(),
-			["run", "a", "b", "c"]
-		);
-		let many =
-			cards(&[("a", 5_000), ("b", 9_000), ("run", 0), ("c", 7_000), ("d", 1_000), ("e", 2_000)]);
-		assert_eq!(
-			many
-				.iter()
-				.map(|(name, _)| name.as_str())
-				.collect::<Vec<_>>(),
-			["run", "done"]
-		);
-		assert_eq!(many[1].1, "5 done: b, c, a +2");
+		use ToolStatus::{Cancelled, Done, Error, Running};
+		let names = |cards: &[(String, String)]| -> Vec<String> {
+			cards.iter().map(|(name, _)| name.clone()).collect()
+		};
+		let few = cards(&[
+			("a", Done, 5_000),
+			("off", Cancelled, 1_000),
+			("b", Done, 9_000),
+			("c", Done, 7_000),
+			("run", Running, 0),
+		]);
+		assert_eq!(names(&few), ["run", "a", "b", "c", "off"]);
+		let many = cards(&[
+			("a", Done, 5_000),
+			("off", Cancelled, 9_500),
+			("b", Done, 9_000),
+			("run", Running, 0),
+			("c", Done, 7_000),
+			("bad", Error, 9_900),
+			("d", Done, 1_000),
+			("e", Done, 2_000),
+		]);
+		assert_eq!(names(&many), ["bad", "run", "done", "off"]);
+		assert_eq!(many[2].1, "5 done: b, c, a +2");
 	}
 
 	#[test]

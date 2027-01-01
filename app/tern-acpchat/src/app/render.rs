@@ -124,6 +124,12 @@ impl App {
 		});
 		let config = &self.transcript.session.config;
 		let model = self.active_model().unwrap_or(&self.launch.agent.name);
+		let legacy = self.session.legacy.as_ref();
+		let model_id =
+			select_of(&self.transcript.session.config, &acp::SessionConfigOptionCategory::Model)
+				.map(|(_, model)| &*model.current_value.0)
+				.or_else(|| legacy.map(|models| models.current.as_str()))
+				.unwrap_or_default();
 		let effort = self.active_effort();
 		let mode = match self
 			.session
@@ -183,6 +189,7 @@ impl App {
 				child,
 				now,
 				model,
+				model_id,
 				models: self.listed_models(),
 				effort,
 				mode,
