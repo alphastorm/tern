@@ -45,14 +45,18 @@ impl Roster {
 			.map(|r| {
 				let (text, tone) = badge(r.status);
 				let took = r.took.unwrap_or_else(|| now.saturating_sub(r.started));
-				json!({
+				let mut item = json!({
 					"id": r.id,
 					"label": r.name,
 					"detail": r.task,
 					"depth": r.depth,
 					"badges": [{"text": text, "tone": tone}],
 					"facts": {"tools": r.tools, "time": elapsed(took)},
-				})
+				});
+				if !r.model.is_empty() {
+					item["facts"]["model"] = json!(r.model);
+				}
+				item
 			})
 			.collect()
 	}
@@ -169,7 +173,8 @@ impl Overlay for Roster {
 			.prop("order", self.ids())
 			.prop(
 				"columns",
-				json!([{"format": "num", "id": "tools"}, {"format": "elapsed", "id": "time"}]),
+				json!([{"format": "dim", "id": "model"}, {"format": "num", "id": "tools"},
+					{"format": "elapsed", "id": "time"}]),
 			)
 			.prop("empty", stencil_i18n::tr!("overlays_roster.no_subagents_yet").into_owned())
 			.prop("total", self.rows.len())
@@ -250,6 +255,7 @@ mod tests {
 			depth:       0,
 			output:      String::new(),
 			cancellable: false,
+			model:       String::new(),
 			session:     id.into(),
 		}
 	}

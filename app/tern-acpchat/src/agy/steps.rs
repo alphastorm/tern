@@ -28,6 +28,8 @@ pub enum Step {
 		content:    Option<String>,
 		#[serde(default)]
 		tool_calls: Vec<Call>,
+		#[serde(flatten)]
+		request:    Request,
 	},
 	Generic {
 		step_index: u64,
@@ -128,6 +130,25 @@ impl Progress {
 			Step::SystemMessage { .. } => *self = Self::Started,
 			Step::ErrorMessage { .. } | Step::Ignored => {},
 		}
+	}
+}
+
+/// The model request a step came of.
+#[derive(Debug, Default, Deserialize)]
+pub struct Request {
+	/// The model's id with its thinking level (`gemini-4-neon-high`).
+	#[serde(default)]
+	pub model:         String,
+	#[serde(default)]
+	input_tokens:      u64,
+	#[serde(default)]
+	cache_read_tokens: u64,
+}
+
+impl Request {
+	/// The tokens of the conversation the model read, 0 when agy didn't say.
+	pub const fn context(&self) -> u64 {
+		self.input_tokens.saturating_add(self.cache_read_tokens)
 	}
 }
 

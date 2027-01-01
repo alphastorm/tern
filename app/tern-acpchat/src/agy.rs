@@ -11,7 +11,7 @@ use std::{
 use flume::{Receiver, Sender};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use stencil_acp::{acp, registry};
+use stencil_acp::{acp, ext::legacy, registry};
 use stencil_encoding::hex;
 use stencil_hash::HashMap;
 use stencil_thread::{Builder, Qos, Wake};
@@ -21,12 +21,30 @@ use crate::{config::select_of, model::ToolStatus};
 pub(crate) mod quota;
 mod steps;
 use steps::Progress;
-pub use steps::Step;
+pub use steps::{Request, Step};
 
 /// How many bytes of text go into a prompt that passes earlier messages along.
 /// Antigravity (1.5.32 to 1.6.4) cuts one after 190 KB, and what the user just
 /// wrote stands at its end.
 pub const REWOUND_PROMPT: usize = 128 * 1024;
+
+/// Model `id` of a request as `models` names it, its level apart: `Gemini Neon
+/// · high` for `gemini-4-neon-high`.
+pub(crate) fn named(models: &[legacy::Model], id: &str) -> String {
+	// Some are served under a tier's id (`gemini-4-hydrogen-tiered-high`).
+	let listed = id.replace("-tiered-", "-");
+	let Some(model) = models.iter().find(|model| model.id == listed) else {
+		return id.to_owned();
+	};
+	let level = model
+		.name
+		.strip_suffix(')')
+		.and_then(|name| name.rsplit_once(" ("));
+	level.map_or_else(
+		|| model.name.clone(),
+		|(name, level)| format!("{name} · {}", level.to_lowercase()),
+	)
+}
 
 const POLL: Duration = Duration::from_millis(500);
 const DISCOVERY: u8 = 30;

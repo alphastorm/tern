@@ -88,7 +88,7 @@ impl App {
 		if changed && self.overlays.contains(Roster::KEY) {
 			self
 				.overlays
-				.feed(Roster::KEY, Feed::Agents(self.transcript.subagents()));
+				.feed(Roster::KEY, Feed::Agents(self.subagent_rows()));
 		}
 		self.refresh_log();
 		self.show_waiting();
