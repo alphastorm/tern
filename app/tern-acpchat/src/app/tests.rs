@@ -1649,6 +1649,29 @@ fn only_claude_is_asked_for_its_messages() {
 }
 
 #[test]
+fn what_an_agent_keeps_with_a_session_goes_out_once() {
+	let mut chat =
+		Chat::with(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+	let note = json!({"systemPrompt": {"append": "You run in Tern."}});
+	chat
+		.app
+		.launch
+		.forward
+		.first
+		.insert("antigravity".to_owned(), note.clone());
+	chat.app.new_session();
+	chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s2"})));
+	chat.app.reopen(acp::SessionId::new("s2"));
+	let sent = chat.wire_until(|sent| sent.iter().any(|m| m["method"] == "session/load"));
+	let meta = |method: &str| {
+		let sent = sent.iter().find(|m| m["method"] == method).expect(method);
+		sent["params"]["_meta"].clone()
+	};
+	assert_eq!(meta("session/new"), json!({"antigravity": note}));
+	assert_eq!(meta("session/load"), Value::Null);
+}
+
+#[test]
 fn antigravity_turns_take_a_second_prompt_and_end_with_its_answer() {
 	let end_turn = || Ok(json!({"stopReason": "end_turn"}));
 	let mut chat = Chat::agy();
