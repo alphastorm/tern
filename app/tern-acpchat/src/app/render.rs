@@ -51,7 +51,8 @@ impl App {
 			&& let Ok(found) = found.try_recv()
 		{
 			self.session.pictures = None;
-			self.transcript.pictures = found;
+			// Those of calls that only the log has may be there already.
+			self.transcript.pictures.extend(found);
 			self.screen.dirty = true;
 		}
 	}

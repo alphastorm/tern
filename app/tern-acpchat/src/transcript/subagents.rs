@@ -56,6 +56,8 @@ pub struct LocalLog {
 	deliveries: Vec<Delivery>,
 	/// Invalidates the view for messages after the last entry.
 	tail_rev:   u64,
+	/// When it ended, once it did.
+	ended:      Option<u64>,
 }
 
 #[derive(Debug)]
@@ -598,6 +600,7 @@ impl Transcript {
 		} else {
 			update.status
 		};
+		log.ended = status.settled().then_some(now);
 		if status.settled() {
 			for item in &mut log.transcript.items {
 				if let Entry::Turn(turn) = &mut item.entry {
@@ -622,6 +625,25 @@ impl Transcript {
 			tool.took = status.settled().then(|| now.saturating_sub(tool.started));
 			tool.said = report.unwrap_or_default();
 		});
+	}
+
+	/// Has the cards of Antigravity's subagents run from their launches to
+	/// their ends. A subagent can be seen to be over before agy's log said when
+	/// it was launched.
+	pub(super) fn time_agents(&mut self) {
+		let ends: Vec<(String, Option<u64>)> = self
+			.agents
+			.iter()
+			.filter_map(|agent| match &agent.log {
+				Log::Local(log) => Some((agent.call.clone(), log.ended)),
+				Log::Native(_) => None,
+			})
+			.collect();
+		for (call, end) in ends {
+			self.with_tool(&call, |tool| {
+				tool.took = end.map(|end| end.saturating_sub(tool.started));
+			});
+		}
 	}
 
 	/// The card of the Antigravity subagent that made call `id`.
@@ -759,7 +781,27 @@ impl Transcript {
 				self.with_tool(&tool, |tool| tool.images.insert(0, (0, id)));
 			}
 		}
-		!self.pictures.is_empty()
+		while read < PICTURES_AT_ONCE
+			&& let Some((entry, path)) = self.asked.pop()
+		{
+			let Some(Item { entry: Entry::User(user), rev, .. }) =
+				self.items.iter_mut().find(|item| item.id == entry)
+			else {
+				continue;
+			};
+			let Some((bytes, mime)) = local_image(&path) else {
+				continue;
+			};
+			read += bytes.len();
+			user.images += 1;
+			*rev += 1;
+			if drawable(&bytes, mime)
+				&& let Some(id) = blob(bytes, mime)
+			{
+				user.blobs.insert(0, id);
+			}
+		}
+		!(self.pictures.is_empty() && self.asked.is_empty())
 	}
 
 	/// Stop observing when switching to a different session without a replay.

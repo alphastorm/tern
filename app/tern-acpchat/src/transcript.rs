@@ -560,6 +560,9 @@ pub struct Transcript {
 	/// ([`Transcript::show_pictures`]): a subagent's, and those of a reopened
 	/// chat.
 	pub pictures:  Vec<(String, PathBuf)>,
+	/// The pictures that went with a reopened Antigravity chat's prompts, by
+	/// entry id, until they show.
+	asked:         Vec<(u64, PathBuf)>,
 }
 
 impl Transcript {

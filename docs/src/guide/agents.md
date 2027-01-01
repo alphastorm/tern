@@ -115,7 +115,12 @@ or Esc to return to your draft without stopping the parent. Finished cards
 fold into dots. Claude Code and Codex stream the work over ACP; for
 Antigravity, Tern reads the child transcripts, and the pictures the children
 looked at, saved on the machine running the chat. A reopened Antigravity chat
-shows the latest pictures it looked at itself from there too.
+shows the latest pictures it looked at itself from there too, and gets back
+from Antigravity's log what Antigravity leaves out when it sends the chat
+again: commands and their output, thoughts, times, finished subagents and
+where the context was compacted. In a running chat, a divider marks each
+compaction, with the tokens before and after it once they are known; click it
+for the summary.
 
 In **Antigravity** chats, type `/btw` and a question to ask it on the side,
 even while a turn runs. A copy of the session answers in a note where you

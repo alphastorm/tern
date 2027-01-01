@@ -166,6 +166,7 @@ versions (`src/changelog.rs`).
 - The Agents tray shows the finished count in a narrow bar to the right of its other cards, leaving more room for running and failed agents
 - In Claude Code ACP chats, `/resume` opens the session list when the agent has no command of its own by that name
 - Streaming replies use less CPU in long chats: the code, table or list above the line being written is no longer drawn again with it
+- Antigravity chats show where the context was compacted, with the tokens before and after it; click the divider for the summary
 
 #### Tabs
 
@@ -320,6 +321,7 @@ versions (`src/changelog.rs`).
 - In a long bash command an agent runs, selected text was deselected and indented lines jumped to the left edge once the command passed 32 lines
 - A code block indented slightly under a list in a reply lost the lines after its first blank line
 - Chats of other programs that call themselves omp offered omp-only actions such as Copy link to chat
+- A reopened Antigravity chat came back without most of its commands and their output, its thoughts, the steps it ticked off, its finished subagents and the pictures in your messages, and its web searches and questions showed no result
 
 #### Tabs
 

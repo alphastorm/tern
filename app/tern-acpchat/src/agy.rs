@@ -5,7 +5,7 @@ use std::{
 	fs::File,
 	io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
 	path::{Component, Path, PathBuf},
-	time::Duration,
+	time::{Duration, UNIX_EPOCH},
 };
 
 use flume::{Receiver, Sender};
@@ -16,20 +16,22 @@ use stencil_encoding::hex;
 use stencil_hash::HashMap;
 use stencil_thread::{Builder, Qos, Wake};
 
-use crate::{config::select_of, model::ToolStatus};
+use crate::{config::select_of, model::ToolStatus, transcript::now_ms};
 
 pub mod history;
 pub(crate) mod quota;
 mod steps;
 use steps::Progress;
-pub use steps::Step;
+pub use steps::{Checkpoint, Step};
+pub(crate) use steps::{clock, error_text, result, set_result, settle, task_result};
 
 /// How many bytes of text go into a prompt that passes earlier messages along.
 /// Antigravity (1.5.32 to 1.6.4) cuts one after 190 KB, and what the user just
 /// wrote stands at its end.
 pub const REWOUND_PROMPT: usize = 128 * 1024;
 
-/// How many bytes of pictures a reopened chat shows again, the latest first.
+/// How many bytes of pictures a reopened chat shows again, the latest first:
+/// those its reads looked at, and as many that went with its prompts.
 const REOPENED_PICTURES: u64 = 16 << 20;
 
 const POLL: Duration = Duration::from_millis(500);
@@ -108,7 +110,7 @@ pub struct Update {
 /// A read-only tailer scoped to one Antigravity parent session.
 pub struct Observer {
 	requests: Sender<String>,
-	updates:  Receiver<Update>,
+	updates:  Receiver<(Update, u64)>,
 }
 
 impl Observer {
@@ -146,7 +148,8 @@ impl Observer {
 					}
 					if store
 						.poll(&root, &parent, |update| {
-							tx.send(update).ok()?;
+							let at = reached(&root, &update);
+							tx.send((update, at)).ok()?;
 							wake.wake();
 							Some(())
 						})
@@ -165,10 +168,26 @@ impl Observer {
 		let _ = self.requests.send(call);
 	}
 
-	/// Drain the batches ready for this frame without waiting on the worker.
-	pub(crate) fn updates(&self) -> impl Iterator<Item = Update> + '_ {
+	/// Drain the batches ready for this frame without waiting on the worker,
+	/// each with the time (ms) that its state is of.
+	pub(crate) fn updates(&self) -> impl Iterator<Item = (Update, u64)> + '_ {
 		self.updates.try_iter()
 	}
+}
+
+/// When the child got to the state in `update`. One that is over logged last
+/// when it ended, which can be long before the chat is opened again.
+fn reached(root: &Path, update: &Update) -> u64 {
+	let now = now_ms();
+	if !update.status.settled() {
+		return now;
+	}
+	log_of(root, &update.session)
+		.and_then(|log| log.metadata()?.modified())
+		.ok()
+		.and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+		.and_then(|at| u64::try_from(at.as_millis()).ok())
+		.map_or(now, |at| at.min(now))
 }
 
 #[derive(Default)]
@@ -561,19 +580,36 @@ fn link_deliveries(root: &Path, parent: &str, session: &str, steps: &mut [Step])
 	}
 }
 
-/// One bounded batch of the full log (`transcript.jsonl` beside it cuts long
-/// arguments and results short). Keep the cursor before a partial final line
-/// until agy appends its newline, including when a UTF-8 character is split
-/// across writes. A line longer than a batch is skipped whole, so the steps
-/// after it still arrive.
+/// The full log of conversation `session` (`transcript.jsonl` beside it cuts
+/// long arguments and results short).
+fn log_of(root: &Path, session: &str) -> io::Result<PathBuf> {
+	let logs = directory(root.to_owned(), &["brain", session, ".system_generated", "logs"])?;
+	Ok(logs.join("transcript_full.jsonl"))
+}
+
+/// [`tail_until`] the end of the log.
 fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> io::Result<bool> {
-	let path = directory(root.to_owned(), &["brain", session, ".system_generated", "logs"])?
-		.join("transcript_full.jsonl");
+	tail_until(root, session, offset, u64::MAX, steps)
+}
+
+/// One bounded batch of the full log's lines that start before `until`. Keep
+/// the cursor before a partial final line until agy appends its newline,
+/// including when a UTF-8 character is split across writes. A line longer than
+/// a batch is skipped whole, so the steps after it still arrive.
+fn tail_until(
+	root: &Path,
+	session: &str,
+	offset: &mut u64,
+	until: u64,
+	steps: &mut Vec<Step>,
+) -> io::Result<bool> {
+	let path = log_of(root, session)?;
 	let meta = path.symlink_metadata()?;
 	if !meta.is_file() || meta.len() < *offset || meta.len() == 0 {
 		return Err(io::ErrorKind::InvalidData.into());
 	}
-	if meta.len() == *offset {
+	let len = meta.len().min(until);
+	if len <= *offset {
 		return Ok(false);
 	}
 	let mut file = File::open(path)?;
@@ -581,7 +617,7 @@ fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> 
 	let mut reader = BufReader::new(file);
 	let mut line = Vec::new();
 	let start = *offset;
-	while steps.len() < 128 && *offset - start < 512 * 1024 {
+	while steps.len() < 128 && *offset - start < 512 * 1024 && *offset < until {
 		line.clear();
 		let n = reader.by_ref().take(8 << 20).read_until(b'\n', &mut line)?;
 		if n == 0 {
@@ -617,7 +653,7 @@ fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> 
 		steps.push(serde_json::from_slice(&line)?);
 		*offset += n as u64;
 	}
-	Ok(*offset < meta.len())
+	Ok(*offset < len)
 }
 
 #[cfg(test)]
@@ -701,6 +737,28 @@ mod tests {
 		let updates = poll(&mut store, root);
 		assert_eq!(updates[0].session, CHILD);
 		assert_eq!(updates[0].call, "different");
+	}
+
+	#[test]
+	fn a_subagent_ended_when_it_last_logged_however_late_that_is_seen() {
+		let tmp = tempfile::tempdir().unwrap();
+		let root = tmp.path();
+		let (db, _, log) = fixture(root);
+		let logged = Duration::from_secs(1_700_000_000);
+		File::options()
+			.append(true)
+			.open(log)
+			.and_then(|log| log.set_modified(UNIX_EPOCH + logged))
+			.unwrap();
+		let mut store = Store::default();
+		store.track("call".into());
+		let began = now_ms();
+		assert!(reached(root, &poll(&mut store, root)[0]) >= began, "it still runs");
+		db.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE'", [])
+			.unwrap();
+		let over = poll(&mut store, root);
+		assert_eq!(over[0].status, ToolStatus::Done);
+		assert_eq!(u128::from(reached(root, &over[0])), logged.as_millis());
 	}
 
 	#[test]
