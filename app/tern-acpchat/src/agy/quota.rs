@@ -16,7 +16,7 @@ use stencil_acp::{
 #[cfg(windows)]
 use stencil_os::process::Leaving;
 use stencil_thread::{Qos, Wake};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const LIMIT: u64 = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -79,9 +79,24 @@ pub fn supports(version: &str) -> bool {
 }
 
 async fn run(mut command: Command, timeout: Duration) -> Option<QuotaStatus> {
+	command.args(["usage", "--json"]);
+	parse(&answer(command, &[], timeout).await?)
+}
+
+/// What a command prints that reads `input`, if there is any, kept from a
+/// terminal and a browser; `None` unless it succeeds within `timeout`.
+pub(super) async fn answer(
+	mut command: Command,
+	input: &[u8],
+	timeout: Duration,
+) -> Option<Vec<u8>> {
+	let stdin = if input.is_empty() {
+		Stdio::null()
+	} else {
+		Stdio::piped()
+	};
 	command
-		.args(["usage", "--json"])
-		.stdin(Stdio::null())
+		.stdin(stdin)
 		.stdout(Stdio::piped())
 		.stderr(Stdio::null())
 		.env("BROWSER", "false")
@@ -101,17 +116,25 @@ async fn run(mut command: Command, timeout: Duration) -> Option<QuotaStatus> {
 		stencil_os::process::kill_on_close(handle, Leaving::Never)?
 	};
 	let mut stdout = child.stdout.take()?.take(LIMIT + 1);
+	let stdin = child.stdin.take();
+	let write = async {
+		if let Some(mut stdin) = stdin {
+			// One that never reads it may be gone already.
+			let _ = stdin.write_all(input).await;
+		}
+	};
 	let mut bytes = Vec::new();
 	// Read to EOF before waiting. A descendant holding the pipe open must
 	// not outlive the deadline, nor can the leader's pid be reused meanwhile.
 	let read = async {
-		if stdout.read_to_end(&mut bytes).await.ok()? > LIMIT as usize {
+		let ((), read) = tokio::join!(write, stdout.read_to_end(&mut bytes));
+		if read.ok()? > LIMIT as usize {
 			return None;
 		}
 		child.wait().await.ok()
 	};
 	match tokio::time::timeout(timeout, read).await {
-		Ok(Some(status)) if status.success() => parse(&bytes),
+		Ok(Some(status)) if status.success() => Some(bytes),
 		Ok(Some(_)) => None,
 		_ => {
 			#[cfg(unix)]
