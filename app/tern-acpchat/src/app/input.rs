@@ -226,8 +226,9 @@ impl App {
 			.escaped
 			.take()
 			.is_some_and(|at| at.elapsed() < EXIT_ARM);
+		let aside = std::mem::take(&mut self.draft.aside);
 		if let Some(shortcut) = shortcut(key, self.draft.composer.text.is_empty()) {
-			return self.shortcut(ui, shortcut, armed);
+			return self.shortcut(ui, shortcut, armed, aside);
 		}
 		if key.name == "paste"
 			&& key
@@ -242,8 +243,9 @@ impl App {
 		}
 	}
 
-	/// Runs a chat shortcut; `armed`: an Esc came just before.
-	fn shortcut(&mut self, ui: &mut Ui, shortcut: Shortcut, armed: bool) {
+	/// Runs a chat shortcut; `armed`: an Esc came just before; `aside`: a side
+	/// question ended just before.
+	fn shortcut(&mut self, ui: &mut Ui, shortcut: Shortcut, armed: bool, aside: bool) {
 		match shortcut {
 			Shortcut::Escape => {
 				let draft = !self.draft.composer.text.is_empty();
@@ -257,10 +259,24 @@ impl App {
 					self.abandon(opening);
 					return;
 				}
-				if self.prompts.turn.is_none() && !draft && self.stop_asides() {
-					return;
+				let running = self.prompts.turn.is_some();
+				if running || !draft {
+					let stopped = self.stop_asides();
+					self.draft.aside = false;
+					if stopped && !running {
+						return;
+					}
+					// In the agents' own interfaces Esc puts a side question's
+					// answer away: here it must not stop the turn.
+					if running && (stopped || aside) {
+						self.transcript.notice(
+							Tone::Info,
+							stencil_i18n::tr!("app_input.press_esc_again_to_stop").into_owned(),
+						);
+						return;
+					}
 				}
-				match escape(self.prompts.turn.is_some(), draft, armed) {
+				match escape(running, draft, armed) {
 					Escape::Stop => self.cancel_turn(ui),
 					Escape::Arm => {
 						self.draft.escaped = Some(Instant::now());
@@ -423,8 +439,14 @@ impl App {
 			dock::Action::Back => self.screen.child = None,
 			dock::Action::Move(cwd) => self.move_session(ui, cwd),
 			_ if self.screen.child.is_some() => {},
-			dock::Action::Edit(edit) => self.draft.composer.edit_draft(&edit),
-			dock::Action::Undo => self.draft.composer.undo(),
+			dock::Action::Edit(edit) => {
+				self.draft.aside = false;
+				self.draft.composer.edit_draft(&edit);
+			},
+			dock::Action::Undo => {
+				self.draft.aside = false;
+				self.draft.composer.undo();
+			},
 			dock::Action::Send(text) => {
 				if text == self.draft.composer.text {
 					self.submit_draft(ui, Delivery::Interrupt);

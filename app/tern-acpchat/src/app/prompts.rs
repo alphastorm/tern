@@ -555,6 +555,7 @@ impl App {
 			.transcript
 			.keep_files(request.prompt.into_iter().skip(earlier));
 		self.index_session(None);
+		self.draft.aside = false;
 		self.prompts.turn = Some(Turn {
 			started:   Instant::now(),
 			age:       None,

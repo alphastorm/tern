@@ -234,6 +234,7 @@ impl App {
 		run.ended = true;
 		run.prompt = Vec::new();
 		let fork = run.fork.clone();
+		self.draft.aside = true;
 		self.transcript.with_aside(note, |aside| {
 			aside.status = status;
 			aside.call = None;
