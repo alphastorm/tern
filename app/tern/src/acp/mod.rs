@@ -467,12 +467,7 @@ mod tests {
 		let forward = told(typed(), "agy");
 		assert_eq!(forward.args, args);
 		let note = &forward.first["antigravity"]["systemPrompt"]["append"];
-		assert!(
-			note
-				.as_str()
-				.is_some_and(|note| note.contains("inside Tern")),
-			"{note}"
-		);
+		assert_eq!(note, crate::omp::SYSTEM_NOTE);
 		assert_eq!(told(typed(), "codex"), typed());
 	}
 
