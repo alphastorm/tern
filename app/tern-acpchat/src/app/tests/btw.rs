@@ -357,11 +357,18 @@ fn esc_after_a_side_question_stops_the_turn_only_when_pressed_again() {
 	assert_eq!(edited.app.draft.composer.text, " sent yet");
 	let mut undone = answered();
 	undone.take(&json!({"ev": "undo", "sf": SURFACE, "id": INPUT_ID}));
+	let mut sent = answered();
+	sent.take(&json!({"ev": "send", "sf": SURFACE, "id": INPUT_ID, "text": "not sent yet"}));
 	let mut next = answered();
 	next.submit("then", Delivery::FollowUp);
 	next.reply(|p| matches!(p, Pending::Prompt(_)), Ok(json!({"stopReason": "end_turn"})));
-	for chat in [&mut typed, &mut edited, &mut undone, &mut next] {
+	for chat in [&mut typed, &mut edited, &mut undone, &mut sent, &mut next] {
 		esc(chat);
 		assert_eq!(stopping(chat), Some(true));
 	}
+	// One that is stopping already needs no second Esc.
+	let mut stopped = answered();
+	stopped.app.cancel_turn(&mut stopped.ui);
+	esc(&mut stopped);
+	assert_eq!((stopping(&stopped), stopped.notices()), (Some(true), Vec::<&str>::new()));
 }

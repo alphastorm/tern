@@ -44,8 +44,8 @@ const EXIT_ARM: Duration = Duration::from_millis(1500);
 /// or completion list did not take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Shortcut {
-	/// Esc: stops the turn, else clears the draft on a second press
-	/// ([`escape`]).
+	/// Esc: stops the turn, on a second press after a side question; else
+	/// clears the draft on a second press ([`escape`]).
 	Escape,
 	/// Alt+M: the next mode (`session/set_mode`, or the mode option's
 	/// `session/set_config_option`).
@@ -259,7 +259,9 @@ impl App {
 					self.abandon(opening);
 					return;
 				}
-				let running = self.prompts.turn.is_some();
+				let turn = self.prompts.turn.as_ref();
+				let running = turn.is_some();
+				let stopping = turn.is_some_and(|turn| turn.stopping);
 				if running || !draft {
 					let stopped = self.stop_asides();
 					self.draft.aside = false;
@@ -268,7 +270,7 @@ impl App {
 					}
 					// In the agents' own interfaces Esc puts a side question's
 					// answer away: here it must not stop the turn.
-					if running && (stopped || aside) {
+					if running && !stopping && (stopped || aside) {
 						self.transcript.notice(
 							Tone::Info,
 							stencil_i18n::tr!("app_input.press_esc_again_to_stop").into_owned(),

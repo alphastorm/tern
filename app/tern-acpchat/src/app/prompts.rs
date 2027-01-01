@@ -295,6 +295,8 @@ impl App {
 	/// empty submit that interrupts while a turn runs and prompts are queued
 	/// stops the turn quietly so the queued prompts send next.
 	pub(super) fn submit(&mut self, ui: &mut Ui, raw: &str, delivery: Delivery) {
+		// After this, an Esc is about the turn again.
+		self.draft.aside = false;
 		let text = raw.trim();
 		if text.is_empty() && self.draft.composer.attachments().is_empty() {
 			if raw.is_empty()
