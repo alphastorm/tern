@@ -1699,9 +1699,24 @@ fn what_spotlight_saved_shows_after_the_call_it_shaped() {
 	};
 	let ls = json!({"command": "ls"});
 	apply(&mut t, call("ls", "execute", ls.clone(), &shaped(1_234)), 1_100);
-	apply(&mut t, call("plain", "execute", ls.clone(), "[Spotlight: saved by the bell]"), 1_200);
-	let cut = "[Spotlight: saved 1200 tokens, kept 2 of 50 lines";
-	apply(&mut t, call("cut", "execute", ls, cut), 1_250);
+	for (id, other) in [
+		("plain", "[Spotlight: saved by the bell]"),
+		("cut", "[Spotlight: saved 1200 tokens, kept 2 of 50 lines"),
+		("more", "[Spotlight: saved 900 tokens, kept 5 of 2 lines. Hidden lines: none.]"),
+		("else", "[Spotlight: saved 900 tokens, kept 2 of 5 lines. And so on.]"),
+	] {
+		apply(&mut t, call(id, "execute", ls.clone(), other), 1_200);
+	}
+	// A result in a code fence, with nothing in the block after it, and one that
+	// only came as a command's output.
+	let mut fenced = call("fenced", "execute", ls.clone(), &format!("```\n{}```", shaped(77)));
+	let blocks = fenced["content"].as_array_mut().expect("the content");
+	blocks.push(json!({"type": "content", "content": {"type": "text", "text": " "}}));
+	apply(&mut t, fenced, 1_250);
+	let mut raw = call("raw", "execute", ls, "");
+	raw["content"] = json!([]);
+	raw["rawOutput"] = json!({"output": shaped(88), "exit_code": 0});
+	apply(&mut t, raw, 1_260);
 	apply(&mut t, call("one", "read", json!({"path": "/a.rs"}), &shaped(56)), 1_300);
 	apply(&mut t, call("two", "read", json!({"path": "/b.rs"}), &shaped(12_345)), 1_400);
 	let nodes = render(&t);
@@ -1717,13 +1732,10 @@ fn what_spotlight_saved_shows_after_the_call_it_shaped() {
 			(before.kind(), node.props()["spans"].clone())
 		})
 		.collect();
-	let said = |star: &str, saved: &str| {
-		json!([{"t": star, "s": "icon"},
+	let said = |saved: &str| {
+		json!([{"t": "\u{f005}", "s": "icon"},
 			{"t": format!("Spotlight kept 2 of 3,400 lines and saved {saved} tokens")}])
 	};
-	assert_eq!(notes, [
-		("tool", said("\u{f005}", "1,234")),
-		("tool", said("\u{f005}", "56")),
-		("tool", said("\u{f1742}", "12,345")),
-	]);
+	let saved = ["1,234", "77", "88", "56", "12,345"];
+	assert_eq!(notes, saved.map(|saved| ("tool", said(saved))));
 }
