@@ -166,6 +166,7 @@ versions (`src/changelog.rs`).
 - The Agents tray shows the finished count in a narrow bar to the right of its other cards, leaving more room for running and failed agents
 - In Claude Code ACP chats, `/resume` opens the session list when the agent has no command of its own by that name
 - Streaming replies use less CPU in long chats: the code, table or list above the line being written is no longer drawn again with it
+- Antigravity's questions, timers, MCP and swarm calls show in a chat as what they do; one Enter answers a single question
 
 #### Tabs
 

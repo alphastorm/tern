@@ -856,6 +856,15 @@ fn alias(given: &str, tool: &Tool) -> &'static str {
 		"write_stdin" | "bashoutput" | "taskoutput" | "killshell" | "killbash" | "manage_task" => {
 			"proc"
 		},
+		// Antigravity's timer.
+		"schedule"
+			if tool.raw_input.as_ref().is_some_and(|input| {
+				let has = |key: &str| input.get(key).is_some();
+				has("Prompt") && (has("DurationSeconds") || has("CronExpression"))
+			}) =>
+		{
+			"proc"
+		},
 		"read" | "read_file" | "view_image" | "webfetch" | "web_fetch" | "fetch" => "read",
 		"notebookedit" | "notebookread" => "notebook",
 		"edit" | "multiedit" | "apply_patch" | "patch" | "replace" | "str_replace" | "edit_file" => {
@@ -870,10 +879,10 @@ fn alias(given: &str, tool: &Tool) -> &'static str {
 		"todowrite" | "todo" | "taskcreate" | "taskupdate" | "tasklist" | "taskget"
 		| "updatetodos" => "todo",
 		"exitplanmode" | "enterplanmode" | "createplan" => "plan_mode",
-		"askuserquestion" | "ask" => "ask",
+		"askuserquestion" | "ask" | "ask_question" => "ask",
 		"skill" => "skill",
 		"sendmessage" | "taskstop" | "listagents" | "monitor" | "send_message"
-		| "manage_subagents" => "agent_control",
+		| "manage_subagents" | "swarm" | "post_message" => "agent_control",
 		"compact" => "compaction",
 		"generateimage" | "generate_image" | "image_generation" | "imagegeneration" => "image",
 		_ => "tool",
@@ -922,6 +931,19 @@ fn mcp_name(tool: &Tool) -> Option<String> {
 	if tool.given.as_deref() == Some("call_mcp_tool")
 		&& let (Some(server), Some(name)) = (field("ServerName"), field("ToolName"))
 	{
+		return Some(format!("mcp__{server}__{name}"));
+	}
+	// Antigravity's `mcp_<server>_<tool>`, which it always says the purpose of.
+	if field("toolSummary").is_some()
+		&& let Some(rest) = tool.given.as_deref().and_then(|g| g.strip_prefix("mcp_"))
+	{
+		// Live, its title is the tool's own name: the server's can have a `_`
+		// too.
+		let titled = tool.title.strip_prefix("MCP Tool ").and_then(|name| {
+			let server = rest.strip_suffix(name)?.strip_suffix('_')?;
+			Some((server, name))
+		});
+		let (server, name) = titled.or_else(|| rest.split_once('_'))?;
 		return Some(format!("mcp__{server}__{name}"));
 	}
 	if flagged && let Some(rest) = tool.title.strip_prefix("mcp.") {
