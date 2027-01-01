@@ -998,6 +998,11 @@ pub(super) fn agent_control(tool: &Tool, cx: &Cx<'_>) -> Card {
 			let mut card =
 				Card::new(stencil_i18n::tr!("view_tools_agents.send_message").into_owned(), "text");
 			if let Some(message) = input(tool, "text") {
+				let to: Vec<&str> = message
+					.split_whitespace()
+					.take_while(|word| word.starts_with('@'))
+					.collect();
+				card.target = (!to.is_empty()).then(|| to.join(" "));
 				card.body.push(ui::md(message.trim()).key("message").into());
 			}
 			card
@@ -2115,7 +2120,7 @@ mod tests {
 			("add", "Agent", Some("dgx-ops")),
 			("kill", "Stop agent", Some("dgx-ops")),
 			("title", "swarm", Some("Fleet upgrade")),
-			("post", "Send message", None),
+			("post", "Send message", Some("@all")),
 		] {
 			let card = tool(&nodes, id);
 			assert_eq!((s(card, "title"), s(card, "target")), (Some(title), target), "{id}");
