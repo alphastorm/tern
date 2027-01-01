@@ -654,9 +654,13 @@ fn a_compaction_shows_its_summary_and_what_it_made_of_the_context() {
 	let shown = ["Compacted · 439K → 82K tokens", "Compacted · 439K → 38K tokens"];
 	assert_eq!(marks(&t), shown);
 
-	// The same step of another session, in which the chat goes on.
+	// The same step of another session, in which the chat goes on; what it read
+	// is no number there.
 	t.submit("new", 0, 8_500);
-	t.amend(past(vec![at(6, Kind::Other)], json!([cut()])), "another");
+	let mut bare = cut();
+	bare["input_tokens"] = Value::Null;
+	bare["cache_read_tokens"] = json!("many");
+	t.amend(past(vec![at(6, Kind::Other)], json!([bare])), "another");
 	t.amend(past(vec![at(9, Kind::Prompt), read(10, 1_000)], json!([])), CHAT);
 	assert_eq!(marks(&t), [shown[0], shown[1], "Compacted"]);
 }
