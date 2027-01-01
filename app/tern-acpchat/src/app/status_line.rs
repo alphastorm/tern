@@ -10,7 +10,7 @@ impl App {
 	/// Starts over with the status line the user has set up by now.
 	pub(super) fn load_status_line(&mut self) {
 		self.status_line = match &self.home {
-			Some(home) if self.agy() => StatusLine::load(home),
+			Some(home) if self.agy() => Some(StatusLine::load(home, self.wake())),
 			_ => None,
 		};
 	}
