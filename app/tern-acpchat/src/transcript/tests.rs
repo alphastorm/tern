@@ -1680,3 +1680,50 @@ fn preempted_turn_ends_without_abort_error_and_cancels_open_tools() {
 	let nodes = render(&t);
 	assert!(with_role(&nodes[1], "omp.assistant.abort").is_empty());
 }
+
+/// A plugin that shaped a result says so in its last line.
+#[test]
+fn what_spotlight_saved_shows_after_the_call_it_shaped() {
+	let mut t = Transcript::new();
+	t.submit("go", 0, 1_000);
+	let call = |id: &str, kind: &str, input: Value, text: &str| {
+		json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": id, "kind": kind,
+			"status": "completed", "rawInput": input,
+			"content": [{"type": "content", "content": {"type": "text", "text": text}}]})
+	};
+	let shaped = |saved: u64| {
+		format!(
+			"a\n… [hidden 2-3399]\nb\n[Spotlight: saved {saved} tokens, kept 2 of 3400 lines. Hidden \
+			 lines: read_file Path=\"/out.txt\" StartLine/EndLine (inclusive).]\n"
+		)
+	};
+	let ls = json!({"command": "ls"});
+	apply(&mut t, call("ls", "execute", ls.clone(), &shaped(1_234)), 1_100);
+	apply(&mut t, call("plain", "execute", ls.clone(), "[Spotlight: saved by the bell]"), 1_200);
+	let cut = "[Spotlight: saved 1200 tokens, kept 2 of 50 lines";
+	apply(&mut t, call("cut", "execute", ls, cut), 1_250);
+	apply(&mut t, call("one", "read", json!({"path": "/a.rs"}), &shaped(56)), 1_300);
+	apply(&mut t, call("two", "read", json!({"path": "/b.rs"}), &shaped(12_345)), 1_400);
+	let nodes = render(&t);
+	let notes: Vec<_> = nodes
+		.iter()
+		.enumerate()
+		.filter(|(_, node)| node.props()["role"] == "omp.tool.spotlight")
+		.map(|(at, node)| {
+			let before = nodes[..at]
+				.iter()
+				.rfind(|node| node.props()["role"] != "omp.tool.spotlight")
+				.expect("a call");
+			(before.kind(), node.props()["spans"].clone())
+		})
+		.collect();
+	let said = |star: &str, saved: &str| {
+		json!([{"t": star, "s": "icon"},
+			{"t": format!("Spotlight kept 2 of 3,400 lines and saved {saved} tokens")}])
+	};
+	assert_eq!(notes, [
+		("tool", said("\u{f005}", "1,234")),
+		("tool", said("\u{f005}", "56")),
+		("tool", said("\u{f1742}", "12,345")),
+	]);
+}

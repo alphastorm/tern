@@ -44,7 +44,7 @@ use stencil_filetype::FileType;
 use tern_sdk::ui::{self, BadgeSpec, CodeMark, Hunk, Node, Span, Text, ToolPreview};
 pub use todo::{plan, plan_doc};
 
-use super::{Action, Context};
+use super::{Action, Context, grouped};
 use crate::{
 	model::{Attachment, Tool, ToolStatus},
 	msg::Msg,
@@ -499,8 +499,45 @@ fn plain_title(tool: &Tool) -> Option<String> {
 	(!t.is_empty()).then(|| t.to_owned())
 }
 
+/// What Spotlight left out of `tool`'s result, as the note omp sends for it
+/// (key `spotlight:<toolCallId>`): its star and figure show on the call's line
+/// and add up on the work's head.
+///
+/// A plugin that shaped the result says so in its last line: `[Spotlight:
+/// saved 1234 tokens, kept 120 of 3400 lines. …]`.
+pub fn spotlight(tool: &Tool) -> Option<Node<Msg>> {
+	/// omp's stars: a shooting one for more than 10k tokens.
+	const STARS: [&str; 2] = ["\u{f005}", "\u{f1742}"];
+	let text = match &tool.raw_output {
+		Some(Value::String(text)) if !text.trim().is_empty() => text,
+		_ => texts(tool).next_back()?,
+	};
+	let last = text.trim_end().rsplit('\n').next()?;
+	let counts = last.strip_prefix("[Spotlight: saved ")?.strip_suffix(']')?;
+	let (saved, rest) = counts.split_once(" tokens, kept ")?;
+	let (kept, rest) = rest.split_once(" of ")?;
+	let (lines, _) = rest.split_once(" lines.")?;
+	let count = |n: &str| n.parse::<u64>().ok();
+	let (saved, kept, lines) = (count(saved)?, count(kept)?, count(lines)?);
+	let words = stencil_i18n::tr!(
+		"view_tools.spotlight",
+		kept = grouped(kept),
+		lines = grouped(lines),
+		saved = grouped(saved)
+	);
+	Some(
+		ui::text([Span::new(STARS[usize::from(saved > 10_000)]).style("icon"), Span::new(words)])
+			.key(format!("spotlight:{}", tool.id))
+			.role("omp.tool.spotlight")
+			.tone("accent")
+			// The figure the host reads, whatever order a language puts them in.
+			.aria(format!("Spotlight: {saved}"))
+			.into(),
+	)
+}
+
 /// The texts of the call's `content` items.
-fn texts(tool: &Tool) -> impl Iterator<Item = &str> {
+fn texts(tool: &Tool) -> impl DoubleEndedIterator<Item = &str> {
 	tool.content.iter().filter_map(|c| match c {
 		acp::ToolCallContent::Content(acp::Content {
 			content: acp::ContentBlock::Text(t), ..
