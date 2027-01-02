@@ -537,22 +537,40 @@ fn a_restored_prompt_is_only_what_the_user_wrote() {
 
 #[test]
 fn a_reopened_chat_shows_the_pictures_that_went_with_a_prompt() {
-	let dir = tempfile::tempdir().expect("a folder");
-	let paths = ["a.png", "b.png"].map(|name| dir.path().join(name));
+	use crate::agy::history::{
+		replayed,
+		tests::{SESSION, store},
+	};
+
+	let home = tempfile::tempdir().expect("home");
+	store(home.path());
+	let brain = home
+		.path()
+		.join(".gemini/antigravity-cli/brain")
+		.join(SESSION);
+	let logs = brain.join(".system_generated/logs");
+	std::fs::create_dir_all(&logs).expect("agy's logs");
+	let paths = ["a.png", "b.png"].map(|name| brain.join(name));
 	for path in &paths {
 		std::fs::write(path, pixel()).expect("a picture");
 	}
-	let mut prompt = wrote(0, "look");
-	prompt["media"] =
-		json!(paths.map(|path| json!({"mime_type": "image/png", "uri": path.to_str()})));
-	let mut t = replay([asked("look"), replied(1, "Nice.")]);
-	t.restore(
-		past(
-			vec![at(0, Kind::Prompt), at(1, Kind::Reply)],
-			json!([prompt, planned(1, "", "Nice.", json!([]))]),
-		),
-		CHAT,
+	let mut prompt = wrote(2, "look");
+	prompt["media"] = json!(
+		paths
+			.each_ref()
+			.map(|path| json!({"mime_type": "image/png", "uri": path}))
 	);
+	let reply = planned(3, "", "Nice.", json!([]));
+	std::fs::write(logs.join("transcript_full.jsonl"), format!("{prompt}\n{reply}\n")).unwrap();
+	let read = replayed(home.path(), SESSION, stencil_thread::Wake::Noop)
+		.expect("the worker")
+		.recv_timeout(std::time::Duration::from_secs(5))
+		.expect("the history");
+	for path in &paths {
+		std::fs::remove_file(path).expect("the worker has the pictures");
+	}
+	let mut t = replay([asked("look"), replied(3, "Nice.")]);
+	t.restore(read, SESSION);
 	let mut sent = 0;
 	while t.show_pictures(&mut |_, _| {
 		sent += 1;

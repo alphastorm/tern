@@ -16,7 +16,11 @@ use stencil_encoding::hex;
 use stencil_hash::HashMap;
 use stencil_thread::{Builder, Qos, Wake};
 
-use crate::{config::select_of, model::ToolStatus, transcript::now_ms};
+use crate::{
+	config::select_of,
+	model::ToolStatus,
+	transcript::{LINKED_IMAGE_MAX, drawable, local_image, now_ms},
+};
 
 pub mod history;
 pub(crate) mod quota;
@@ -33,6 +37,9 @@ pub const REWOUND_PROMPT: usize = 128 * 1024;
 /// How many bytes of pictures a reopened chat shows again, the latest first:
 /// those its reads looked at, and as many that went with its prompts.
 const REOPENED_PICTURES: u64 = 16 << 20;
+
+/// Yield between batches of pictures so the chat can take input.
+pub(crate) const PICTURES_AT_ONCE: u64 = 2 << 20;
 
 const POLL: Duration = Duration::from_millis(500);
 const DISCOVERY: u8 = 30;
@@ -109,8 +116,30 @@ pub struct Update {
 
 /// A read-only tailer scoped to one Antigravity parent session.
 pub struct Observer {
-	requests: Sender<String>,
+	requests: Sender<WatchRequest>,
 	updates:  Receiver<(Update, u64)>,
+}
+
+enum WatchRequest {
+	Track(String),
+	Pictures { session: String, paths: Vec<(String, PathBuf)>, result: Sender<PictureBatch> },
+}
+
+/// A local picture read and probed by a worker.
+#[derive(Debug)]
+pub struct Picture {
+	pub bytes: Vec<u8>,
+	pub mime:  &'static str,
+	pub drawn: bool,
+}
+
+pub(crate) type Pictures = Vec<(String, Picture)>;
+
+/// A bounded load of a visible child's pictures, newest first when drained.
+#[derive(Debug)]
+pub(crate) struct PictureBatch {
+	pub ready:     Pictures,
+	pub remaining: Vec<(String, PathBuf)>,
 }
 
 impl Observer {
@@ -123,7 +152,10 @@ impl Observer {
 		if !home.is_absolute() {
 			return None;
 		}
-		let root = home.join(".gemini/antigravity-cli");
+		Self::in_store(home.join(".gemini/antigravity-cli"), parent, wake)
+	}
+
+	pub(crate) fn in_store(root: PathBuf, parent: &str, wake: Wake) -> Option<Self> {
 		let parent = parent.to_owned();
 		let (requests, rx) = flume::unbounded();
 		let (tx, updates) = flume::bounded(8);
@@ -136,24 +168,36 @@ impl Observer {
 					} else {
 						rx.recv().map_err(|_| flume::RecvTimeoutError::Disconnected)
 					};
+					let mut poll = false;
 					match request {
-						Ok(call) => {
-							store.track(call);
-							for call in rx.try_iter() {
-								store.track(call);
+						Ok(request) => {
+							for request in std::iter::once(request).chain(rx.try_iter()) {
+								match request {
+									WatchRequest::Track(call) => {
+										store.track(call);
+										poll = true;
+									},
+									WatchRequest::Pictures { session, paths, result } => {
+										if !result.is_disconnected() {
+											let _ = result.send(picture_batch(&root, &session, paths));
+											wake.wake();
+										}
+									},
+								}
 							}
 						},
 						Err(flume::RecvTimeoutError::Disconnected) => break,
-						Err(flume::RecvTimeoutError::Timeout) => {},
+						Err(flume::RecvTimeoutError::Timeout) => poll = true,
 					}
-					if store
-						.poll(&root, &parent, |update| {
-							let at = reached(&root, &update);
-							tx.send((update, at)).ok()?;
-							wake.wake();
-							Some(())
-						})
-						.is_none()
+					if poll
+						&& store
+							.poll(&root, &parent, |update| {
+								let at = reached(&root, &update);
+								tx.send((update, at)).ok()?;
+								wake.wake();
+								Some(())
+							})
+							.is_none()
 					{
 						break;
 					}
@@ -165,7 +209,21 @@ impl Observer {
 
 	/// Begin or resume tracking a launch, even when its first turn has ended.
 	pub(crate) fn track(&self, call: String) {
-		let _ = self.requests.send(call);
+		let _ = self.requests.send(WatchRequest::Track(call));
+	}
+
+	/// Read only a batch at a time, and only once the child is on screen.
+	pub(crate) fn load_pictures(
+		&self,
+		session: &str,
+		paths: Vec<(String, PathBuf)>,
+	) -> Option<Receiver<PictureBatch>> {
+		let (result, images) = flume::bounded(1);
+		self
+			.requests
+			.send(WatchRequest::Pictures { session: session.to_owned(), paths, result })
+			.ok()?;
+		Some(images)
 	}
 
 	/// Drain the batches ready for this frame without waiting on the worker,
@@ -316,7 +374,7 @@ pub fn find_pictures(
 	session: &str,
 	reads: Vec<(String, String)>,
 	wake: Wake,
-) -> Option<Receiver<Vec<(String, PathBuf)>>> {
+) -> Option<Receiver<Pictures>> {
 	if reads.is_empty() || !uuid(session) {
 		return None;
 	}
@@ -325,7 +383,9 @@ pub fn find_pictures(
 	Builder::new("acp-agy-pics", Qos::Utility)
 		.spawn(move || {
 			let root = directory(home, &[".gemini", "antigravity-cli"]);
-			match root.and_then(|root| replayed_pictures(&root, &session, reads)) {
+			let load =
+				|path: &Path, room: &mut u64| read_picture(path, room).filter(|image| image.drawn);
+			match root.and_then(|root| replayed_pictures(&root, &session, reads, load)) {
 				Ok(pictures) => {
 					let _ = tx.send(pictures);
 					wake.wake();
@@ -344,11 +404,12 @@ pub fn find_pictures(
 /// chat's. So the reads of one path only get their pictures if the log has as
 /// many, all with a result, or the same picture each time: none is better than
 /// a wrong one.
-fn replayed_pictures(
+fn replayed_pictures<T>(
 	root: &Path,
 	session: &str,
 	reads: Vec<(String, String)>,
-) -> io::Result<Vec<(String, PathBuf)>> {
+	mut load: impl FnMut(&Path, &mut u64) -> Option<T>,
+) -> io::Result<Vec<(String, T)>> {
 	let mut logged: HashMap<String, Vec<Option<PathBuf>>> = HashMap::default();
 	// The paths of reads by the step index of their result, until it comes.
 	let mut owed: HashMap<u64, String> = HashMap::default();
@@ -395,8 +456,7 @@ fn replayed_pictures(
 		.rev()
 		.filter_map(|(call, path)| {
 			let copy = logged.get_mut(&path)?.pop()??;
-			room = room.checked_sub(copy.metadata().ok()?.len())?;
-			Some((call, copy))
+			Some((call, load(&copy, &mut room)?))
 		})
 		.collect();
 	found.reverse();
@@ -438,6 +498,35 @@ fn picture(root: &Path, session: &str, logged: &Path) -> Option<PathBuf> {
 	let own = directory(root.to_owned(), &["brain", session]).ok()?;
 	let path = directory(own, dirs).ok()?.join(name);
 	path.symlink_metadata().ok()?.is_file().then_some(path)
+}
+
+/// Read no more than both the picture limit and the caller's remaining room,
+/// even if the file grows between inspecting and reading it.
+fn read_picture(path: &Path, room: &mut u64) -> Option<Picture> {
+	let (bytes, mime) = local_image(path, (*room).min(LINKED_IMAGE_MAX))?;
+	*room -= bytes.len() as u64;
+	let drawn = drawable(&bytes, mime);
+	Some(Picture { bytes, mime, drawn })
+}
+
+fn picture_batch(root: &Path, session: &str, mut paths: Vec<(String, PathBuf)>) -> PictureBatch {
+	let mut ready = Vec::new();
+	let mut read = 0;
+	while read < PICTURES_AT_ONCE
+		&& let Some((call, path)) = paths.pop()
+	{
+		let mut image_room = LINKED_IMAGE_MAX;
+		if let Some(image) =
+			picture(root, session, &path).and_then(|copy| read_picture(&copy, &mut image_room))
+		{
+			read += image.bytes.len() as u64;
+			if image.drawn {
+				ready.push((call, image));
+			}
+		}
+	}
+	ready.reverse();
+	PictureBatch { ready, remaining: paths }
 }
 
 fn children(root: &Path, parent: &str) -> Option<HashMap<String, ToolStatus>> {
@@ -934,11 +1023,11 @@ mod tests {
 		let reads = reads
 			.iter()
 			.map(|(call, path)| ((*call).to_owned(), (*path).to_owned()));
-		replayed_pictures(root, CHILD, reads.collect())
-			.unwrap()
-			.into_iter()
-			.map(|(call, copy)| (call, copy.file_name().unwrap().display().to_string()))
-			.collect()
+		replayed_pictures(root, CHILD, reads.collect(), |copy, room| {
+			*room = room.checked_sub(copy.metadata().ok()?.len())?;
+			Some(copy.file_name()?.display().to_string())
+		})
+		.unwrap()
 	}
 
 	#[test]

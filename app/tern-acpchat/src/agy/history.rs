@@ -20,9 +20,13 @@ use std::{
 use flume::Receiver;
 use prost::Message;
 use rusqlite::{Connection, OpenFlags};
+use stencil_acp::acp;
+use stencil_encoding::base64::{Engine as _, STANDARD};
 use stencil_thread::{Builder, Qos, Wake};
 
-use super::{REOPENED_PICTURES, Step, directory, log_of, picture, tail_until, uuid};
+use super::{
+	Picture, REOPENED_PICTURES, Step, directory, log_of, picture, read_picture, tail_until, uuid,
+};
 use crate::model::Tokens;
 
 /// `steps.step_type` of a prompt the user sent.
@@ -131,6 +135,13 @@ pub struct Past {
 	pub end:     u64,
 	/// agy was writing one more line there.
 	pub partial: bool,
+}
+
+/// A logged prompt's image, with a preview only if Tern can draw it.
+#[derive(Debug)]
+pub struct PromptPicture {
+	pub file:    acp::ImageContent,
+	pub preview: Option<Picture>,
 }
 
 impl Past {
@@ -246,6 +257,9 @@ fn past_of(home: &Path, session: &str, span: &Range<u64>) -> io::Result<Past> {
 			.unwrap_or(u64::MAX)
 	};
 	past.records = steps(home, session, first)?;
+	if span.end != u64::MAX {
+		load_pictures(&root, session, &mut past.log);
+	}
 	Ok(past)
 }
 
@@ -273,24 +287,38 @@ fn log(root: &Path, session: &str, until: u64, past: &mut Past) {
 			},
 		}
 	}
-	// The latest first.
+}
+
+/// Read and probe before handing the snapshot to the transcript.
+fn load_pictures(root: &Path, session: &str, steps: &mut [Step]) {
 	let (mut looked, mut asked) = (REOPENED_PICTURES, REOPENED_PICTURES);
-	for step in past.log.iter_mut().rev() {
-		let (pictures, room) = match step {
-			Step::Generic { pictures, .. } => (pictures, &mut looked),
-			Step::UserInput { pictures, .. } => (pictures, &mut asked),
-			_ => continue,
-		};
-		let found = |path: PathBuf| {
-			let path = picture(root, session, &path)?;
-			let size = path.metadata().ok()?.len();
-			*room = room.checked_sub(size)?;
-			Some(path)
-		};
-		*pictures = std::mem::take(pictures)
-			.into_iter()
-			.filter_map(found)
-			.collect();
+	let load = |path: PathBuf, room: &mut u64| {
+		let copy = picture(root, session, &path)?;
+		read_picture(&copy, room)
+	};
+	for step in steps.iter_mut().rev() {
+		match step {
+			Step::Generic { pictures, ready, .. } => {
+				ready.extend(
+					std::mem::take(pictures)
+						.into_iter()
+						.filter_map(|path| load(path, &mut looked))
+						.filter(|image| image.drawn),
+				);
+			},
+			Step::UserInput { pictures, ready, .. } => {
+				ready.extend(
+					std::mem::take(pictures)
+						.into_iter()
+						.filter_map(|path| load(path, &mut asked))
+						.map(|image| {
+							let file = acp::ImageContent::new(STANDARD.encode(&image.bytes), image.mime);
+							PromptPicture { file, preview: image.drawn.then_some(image) }
+						}),
+				);
+			},
+			_ => {},
+		}
 	}
 }
 

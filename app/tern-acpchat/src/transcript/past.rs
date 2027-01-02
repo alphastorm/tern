@@ -10,14 +10,14 @@
 use std::{borrow::Cow, collections::VecDeque};
 
 use serde_json::Value;
-use stencil_acp::ext;
+use stencil_acp::{acp, ext};
 use stencil_hash::{HashMap, HashSet};
 
 use super::{Item, Loc, Slot, Transcript, context};
 use crate::{
 	agy::{
 		self, Checkpoint, Step,
-		history::{Kind, Past, Record},
+		history::{Kind, Past, PromptPicture, Record},
 	},
 	model::{
 		Block, Compaction, CompactionStatus, Entry, Notice, Thinking, Tokens, Tone, Tool, ToolStatus,
@@ -186,9 +186,10 @@ impl Transcript {
 
 		let mut launches = Vec::new();
 		let mut asked_at = 0;
+		let mut kept = false;
 		for step in past.log {
 			match step {
-				Step::UserInput { step_index, content, pictures } => {
+				Step::UserInput { step_index, content, ready, .. } => {
 					self.seal(records.between(asked_at, step_index), &observed);
 					asked_at = step_index;
 					let text = prompt(content.as_deref().unwrap_or(""));
@@ -201,10 +202,13 @@ impl Transcript {
 					};
 					user.at = records.created(step_index);
 					let entry = self.next;
+					kept |= !ready.is_empty();
+					user.images += ready.len();
+					for PromptPicture { file, preview } in ready {
+						user.files.push(acp::ContentBlock::Image(file));
+						self.asked.extend(preview.map(|image| (entry, image)));
+					}
 					self.push(Entry::User(user));
-					self
-						.asked
-						.extend(pictures.into_iter().map(|path| (entry, path)));
 				},
 				Step::PlannerResponse {
 					step_index,
@@ -255,7 +259,7 @@ impl Transcript {
 						self.place(tool, None, started);
 					}
 				},
-				Step::Generic { step_index, status, pictures, content, error, exit_code } => {
+				Step::Generic { step_index, status, ready, content, error, exit_code, .. } => {
 					let id = called(&records, step_index);
 					let content = content.unwrap_or_default();
 					let replayed = known.contains(&id);
@@ -281,7 +285,7 @@ impl Transcript {
 					if !replayed {
 						self
 							.pictures
-							.extend(pictures.into_iter().map(|path| (id.clone(), path)));
+							.extend(ready.into_iter().map(|image| (id.clone(), image)));
 					}
 				},
 				Step::SystemMessage { content: Some(text), .. } => {
@@ -347,6 +351,9 @@ impl Transcript {
 			item.rev += 1;
 		}
 		self.items.extend(later);
+		if kept {
+			self.trim_files();
+		}
 		self.time_agents();
 		launches
 	}

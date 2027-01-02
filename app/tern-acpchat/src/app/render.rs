@@ -43,17 +43,31 @@ impl App {
 			.and_then(|(_, s)| current(s))
 	}
 
-	/// Takes the pictures found for the reopened chat.
+	/// Takes the pictures read for the reopened chat or the visible child.
 	pub(super) fn drain_pictures(&mut self) {
-		// While another chat opens, this one is set aside.
-		if self.session.opening.is_none()
-			&& let Some(found) = &self.session.pictures
-			&& let Ok(found) = found.try_recv()
+		if let Some((call, _)) = &self.screen.child
+			&& self.transcript.drain_child_pictures(call)
 		{
-			self.session.pictures = None;
-			// Those of calls that only the log has may be there already.
-			self.transcript.pictures.extend(found);
 			self.screen.dirty = true;
+		}
+		// While another chat opens, this one is set aside.
+		if self.session.opening.is_some() {
+			return;
+		}
+		match self
+			.session
+			.pictures
+			.as_ref()
+			.map(flume::Receiver::try_recv)
+		{
+			Some(Ok(found)) => {
+				self.session.pictures = None;
+				// Those of calls that only the log has may be there already.
+				self.transcript.pictures.extend(found);
+				self.screen.dirty = true;
+			},
+			Some(Err(flume::TryRecvError::Disconnected)) => self.session.pictures = None,
+			_ => {},
 		}
 	}
 
@@ -63,7 +77,12 @@ impl App {
 	fn show_pictures(&mut self, ui: &mut Ui) {
 		let mut blob = |bytes, mime: &str| ui.blob(bytes, mime);
 		let more = match &self.screen.child {
-			Some((call, _)) => self.transcript.show_child_pictures(call, &mut blob),
+			Some((call, _)) => {
+				let observer = self.session.observer.as_ref().map(|(_, observer)| observer);
+				self
+					.transcript
+					.show_child_pictures(call, observer, &mut blob)
+			},
 			None => self.transcript.show_pictures(&mut blob),
 		};
 		if more {

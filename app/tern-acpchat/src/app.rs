@@ -404,7 +404,7 @@ struct SessionState {
 	/// Local Antigravity work belongs to one parent, even during session/load.
 	observer: Option<(acp::SessionId, crate::agy::Observer)>,
 	/// agy's copies of the pictures the open chat's replay only mentions.
-	pictures: Option<Receiver<Vec<(String, PathBuf)>>>,
+	pictures: Option<Receiver<crate::agy::Pictures>>,
 	/// What agy itself keeps of the open Antigravity chat, on its way.
 	past:     Option<Reading>,
 	/// Where the looks after the last two turns ended in agy's log. The next

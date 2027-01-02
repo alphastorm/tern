@@ -832,6 +832,7 @@ fn a_refused_steer_keeps_its_own_images() {
 
 #[test]
 fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
+	const CHILD: &str = "00000000-0000-0000-0000-000000000002";
 	use crate::{
 		agy,
 		model::ToolStatus,
@@ -839,10 +840,12 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 	};
 
 	let dir = tempfile::tempdir().expect("dir");
+	let brain = dir.path().join("brain").join(CHILD);
+	std::fs::create_dir_all(&brain).expect("the child's media folder");
 	// The result of `step`, its picture padded to 1.5 MB: not all go at once.
 	// From step 8 on they are wider than Tern draws.
 	let result = |step: u64| {
-		let path = dir.path().join(format!("media_{step}.png"));
+		let path = brain.join(format!("media_{step}.png"));
 		let width = if step < 8 { 1 } else { 20_000 };
 		let mut png = Vec::new();
 		stencil_image::encode_png(width, 1, &vec![Default::default(); width as usize], &mut png)
@@ -865,6 +868,10 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 			.collect()
 	};
 	let mut chat = Chat::agy();
+	let (wake, loaded) = flume::unbounded();
+	let observer = agy::Observer::in_store(dir.path().to_owned(), "s1", Wake::Channel(wake))
+		.expect("the observer");
+	chat.app.session.observer = Some((acp::SessionId::new("s1"), observer));
 	chat.app.transcript.submit("look", 0, now_ms());
 	for status in ["in_progress", "completed"] {
 		let launch = json!({"sessionUpdate": "tool_call", "toolCallId": "call", "status": status,
@@ -880,7 +887,7 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 	let observe = |chat: &mut Chat, steps: Vec<agy::Step>| {
 		let update = agy::Update {
 			call: "call".to_owned(),
-			session: "child".to_owned(),
+			session: CHILD.to_owned(),
 			status: ToolStatus::Running,
 			steps,
 		};
@@ -898,21 +905,39 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 		};
 		(0..11).filter(drawn).collect()
 	};
+	let prepared = || {
+		loaded
+			.recv_timeout(Duration::from_secs(5))
+			.expect("the worker's batch")
+	};
+	let render = |chat: &mut Chat| {
+		chat.app.drain_pictures();
+		chat.app.render(&mut chat.ui);
+	};
 
 	observe(&mut chat, look(2..5));
 	assert!(shown(&chat).is_empty(), "nobody looks at them yet");
 	chat.app.view_child("call");
 	chat.app.render(&mut chat.ui);
+	prepared();
+	for step in [3, 4] {
+		std::fs::remove_file(brain.join(format!("media_{step}.png"))).unwrap();
+	}
+	render(&mut chat);
 	assert_eq!(shown(&chat), [3, 4]);
-	assert!(chat.app.screen.dirty, "the rest is still to come");
-	chat.app.render(&mut chat.ui);
+	prepared();
+	render(&mut chat);
 	assert_eq!(shown(&chat), [2, 3, 4]);
 	assert!(!chat.app.screen.dirty);
 	observe(&mut chat, look(6..7));
+	prepared();
+	render(&mut chat);
 	assert_eq!(shown(&chat), [2, 3, 4, 6], "one it looks at while open");
 	observe(&mut chat, look(8..11));
-	assert!(chat.app.screen.dirty, "reading what it won't draw takes as long");
-	chat.app.render(&mut chat.ui);
+	prepared();
+	render(&mut chat);
+	prepared();
+	render(&mut chat);
 	assert!(!chat.app.screen.dirty);
 	assert_eq!(shown(&chat), [2, 3, 4, 6]);
 }
@@ -957,12 +982,15 @@ fn a_reopened_antigravity_chat_shows_the_pictures_it_looked_at() {
 	};
 	chat.app.render(&mut chat.ui);
 	assert!(!shown(&chat));
-	let deadline = Instant::now() + Duration::from_secs(30);
-	while !shown(&chat) {
-		assert!(Instant::now() < deadline, "the picture never came");
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while chat.app.session.pictures.is_some() {
 		chat.app.drain_pictures();
-		chat.app.render(&mut chat.ui);
+		assert!(Instant::now() < deadline, "the picture never came");
+		std::thread::yield_now();
 	}
+	std::fs::remove_file(&copy).expect("the worker has already read the copy");
+	chat.app.render(&mut chat.ui);
+	assert!(shown(&chat), "render must not look up the file again");
 }
 
 #[test]
@@ -1012,8 +1040,6 @@ fn rewinding_a_reopened_agy_chat_sends_the_pictures_that_went_with_earlier_promp
 		assert!(Instant::now() < deadline, "the history worker never finished");
 		std::thread::yield_now();
 	}
-	chat.app.render(&mut chat.ui);
-
 	let next = (0..chat.app.transcript.items().len())
 		.find(|&i| chat.app.transcript.user_text(i) == Some("again"))
 		.expect("the second prompt");
