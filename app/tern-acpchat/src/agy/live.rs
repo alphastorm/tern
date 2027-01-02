@@ -16,7 +16,7 @@ use flume::{Receiver, Sender};
 use stencil_hash::HashMap;
 use stencil_thread::{Builder, Qos, Wake};
 
-use super::{directory, history};
+use super::{directory, history, uuid};
 
 /// How often the logs are looked at.
 const LOOK: Duration = Duration::from_millis(500);
@@ -34,6 +34,9 @@ pub(crate) struct Live {
 
 impl Live {
 	pub(crate) fn follow(home: &Path, session: &str, wake: Wake) -> Option<Self> {
+		if !uuid(session) {
+			return None;
+		}
 		let (tx, printed) = flume::unbounded();
 		let open = Arc::new(());
 		let (home, session, followed) = (home.to_owned(), session.to_owned(), Arc::downgrade(&open));
@@ -150,6 +153,13 @@ mod tests {
 	use std::{io::Write as _, time::Instant};
 
 	use super::*;
+
+	#[test]
+	fn a_non_uuid_session_cannot_start_a_live_log_worker() {
+		let home = tempfile::tempdir().expect("home");
+		let (tx, _) = flume::unbounded();
+		assert!(Live::follow(home.path(), "not-a-uuid", Wake::Channel(tx)).is_none());
+	}
 
 	#[test]
 	fn a_commands_log_is_read_as_it_grows() {

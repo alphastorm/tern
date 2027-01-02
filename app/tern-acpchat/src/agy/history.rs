@@ -328,6 +328,9 @@ fn steps(home: &Path, session: &str, first: u64) -> io::Result<Vec<Record>> {
 
 /// The tool call that step `step` of conversation `session` ran.
 pub(super) fn call(home: &Path, session: &str, step: u64) -> Option<String> {
+	if !uuid(session) {
+		return None;
+	}
 	let stored = steps(home, session, step).ok()?;
 	let ran = stored.into_iter().find(|record| record.index == step)?;
 	(!ran.call.is_empty()).then_some(ran.call)
@@ -415,6 +418,17 @@ pub mod tests {
 				(6, 14, NULL), (7, 15, x'FF');",
 			)
 			.expect("the steps");
+	}
+
+	#[test]
+	fn a_non_uuid_session_cannot_resolve_a_tool_call() {
+		let home = tempfile::tempdir().expect("home");
+		store(home.path());
+		assert!(call(home.path(), SESSION, 4).is_some());
+		let dir = home.path().join(".gemini/antigravity-cli/conversations");
+		std::fs::rename(dir.join(format!("{SESSION}.db")), dir.join("not-a-uuid.db"))
+			.expect("the same database under the invalid name");
+		assert_eq!(call(home.path(), "not-a-uuid", 4), None);
 	}
 
 	#[test]
