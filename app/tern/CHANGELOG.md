@@ -23,6 +23,10 @@ versions (`src/changelog.rs`).
 
 - A meter in a plugin or a chat lost its percentage and its total when only its marks changed
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
