@@ -23,17 +23,42 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// How old the limits get before they are read again.
 const EVERY: Duration = Duration::from_mins(5);
 
+/// What asks for the limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+	/// A chat opened: now.
+	Opened,
+	/// A turn ended: once those last read are [`EVERY`] old.
+	Turn,
+	/// A call reported something in a turn: once the last run began [`EVERY`]
+	/// ago, also one that failed, since calls report all the time.
+	Work,
+}
+
 #[derive(Default)]
 pub(crate) struct Reader {
-	pending: Option<flume::Receiver<Option<QuotaStatus>>>,
-	last:    Option<Instant>,
+	pending:          Option<flume::Receiver<Option<QuotaStatus>>>,
+	/// When they were last read.
+	last:             Option<Instant>,
 	/// When the last run began, whatever came of it.
-	asked:   Option<Instant>,
+	asked:            Option<Instant>,
+	/// The time it is for a test.
+	#[cfg(test)]
+	pub(crate) clock: Option<Instant>,
 }
 
 impl Reader {
-	pub(crate) fn start(&mut self, spec: &Spec, cwd: &Path, opened: bool, wake: Wake) {
-		if self.pending.is_some() || (!opened && self.last.is_some_and(|t| t.elapsed() < EVERY)) {
+	/// Starts a run if `ask` is due one and none is under way.
+	pub(crate) fn start(&mut self, ask: Ask, spec: &Spec, cwd: &Path, wake: Wake) {
+		let since = match ask {
+			Ask::Opened => None,
+			Ask::Turn => self.last,
+			Ask::Work => self.asked,
+		};
+		let now = Instant::now();
+		#[cfg(test)]
+		let now = self.clock.unwrap_or(now);
+		if self.pending.is_some() || since.is_some_and(|at| now - at < EVERY) {
 			return;
 		}
 		let mut spec = spec.clone();
@@ -41,17 +66,11 @@ impl Reader {
 		let command = spec.command(cwd);
 		let (tx, rx) = flume::bounded(1);
 		self.pending = Some(rx);
-		self.asked = Some(Instant::now());
+		self.asked = Some(now);
 		stencil_os::io(Qos::Utility).spawn(async move {
 			let _ = tx.send(run(command, TIMEOUT).await);
 			wake.wake();
 		});
-	}
-
-	/// Whether a turn has gone on long enough to read them again. A run that
-	/// failed counts: this is asked for every call the agent makes.
-	pub(crate) fn due(&self) -> bool {
-		self.pending.is_none() && self.asked.is_none_or(|t| t.elapsed() >= EVERY)
 	}
 
 	/// Forgets the run under way, whose account may be gone, and lets the next
@@ -66,7 +85,10 @@ impl Reader {
 		let result = self.pending.as_ref()?.try_recv().ok()?;
 		self.pending = None;
 		let status = result?;
-		self.last = Some(Instant::now());
+		let now = Instant::now();
+		#[cfg(test)]
+		let now = self.clock.unwrap_or(now);
+		self.last = Some(now);
 		Some(status)
 	}
 
@@ -256,11 +278,11 @@ echo '{OUTPUT}'
 		let (tx, rx) = flume::unbounded();
 		let mut reader = Reader::default();
 		let wake = Wake::Channel(tx);
-		reader.start(&spec, dir.path(), true, wake.clone());
-		reader.start(&spec, dir.path(), true, wake.clone());
+		reader.start(Ask::Opened, &spec, dir.path(), wake.clone());
+		reader.start(Ask::Opened, &spec, dir.path(), wake.clone());
 		rx.recv_timeout(Duration::from_secs(3)).unwrap();
 		assert_eq!(reader.take(), parse(OUTPUT.as_bytes()));
-		reader.start(&spec, dir.path(), false, wake);
+		reader.start(Ask::Turn, &spec, dir.path(), wake);
 		assert!(reader.pending.is_none());
 		assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "run\n");
 	}
@@ -282,14 +304,14 @@ echo '{OUTPUT}'
 		let (tx, rx) = flume::unbounded();
 		let mut reader = Reader::default();
 		let wake = Wake::Channel(tx);
-		reader.start(&spec, dir.path(), true, wake.clone());
+		reader.start(Ask::Opened, &spec, dir.path(), wake.clone());
 		let deadline = Instant::now() + Duration::from_secs(30);
 		while !first.exists() {
 			assert!(Instant::now() < deadline, "the first run never started");
 			std::thread::sleep(Duration::from_millis(1));
 		}
 		reader.discard();
-		reader.start(&spec, dir.path(), true, wake);
+		reader.start(Ask::Opened, &spec, dir.path(), wake);
 		rx.recv_timeout(Duration::from_secs(30)).unwrap();
 		assert_eq!(reader.take(), parse(OUTPUT.as_bytes()));
 	}
