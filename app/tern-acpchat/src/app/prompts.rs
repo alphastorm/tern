@@ -144,41 +144,6 @@ pub(super) const fn taken(outcome: Option<SteerOutcome>) -> bool {
 	matches!(outcome, Some(SteerOutcome::Injected | SteerOutcome::StartedNewTurn))
 }
 
-/// The bytes base64 `data` decodes to.
-pub(super) fn decoded_len(data: &str) -> u64 {
-	let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-	let pad = if data.ends_with("==") {
-		2
-	} else {
-		u64::from(data.ends_with('='))
-	};
-	(len / 4 * 3).saturating_sub(pad)
-}
-
-/// Drops the images `limits` don't allow from the prompt (too large, or past
-/// the count); how many it dropped.
-pub(super) fn limit_images(prompt: &mut prompt::Prompt, limits: &ext::ImageLimits) -> usize {
-	let before = prompt.blocks.len();
-	let mut previews = std::mem::take(&mut prompt.images).into_iter();
-	prompt.blocks.retain(|block| {
-		let acp::ContentBlock::Image(image) = block else {
-			return true;
-		};
-		let preview = previews.next().flatten();
-		let fits = limits
-			.max_bytes
-			.is_none_or(|max| decoded_len(&image.data) <= max);
-		let room = limits
-			.max_images
-			.is_none_or(|max| prompt.images.len() < max);
-		if fits && room {
-			prompt.images.push(preview);
-		}
-		fits && room
-	});
-	before - prompt.blocks.len()
-}
-
 /// How a turn that ended `end` settles the program status: stopped,
 /// idle; failed, error with its message; else done.
 pub(super) fn settled_of(end: &End) -> (osc::State, Option<String>) {
@@ -416,23 +381,18 @@ impl App {
 	pub(super) fn build(&mut self, text: &str, attachments: Vec<Attachment>) -> prompt::Prompt {
 		let none = acp::PromptCapabilities::default();
 		let caps = self.agent.caps().map_or(&none, |c| &c.prompt_capabilities);
-		let mut built = prompt::build(text, &self.launch.cwd, attachments, caps);
+		let built = prompt::build(text, &self.launch.cwd, attachments, caps, self.agent.images);
 		if built.dropped > 0 {
-			self.transcript.notice(
-				Tone::Warning,
-				stencil_i18n::tr!("app_prompts.doesn_t_take_images", agent = self.name()),
-			);
-		}
-		let cut = limit_images(&mut built, &self.agent.images);
-		if cut > 0 {
-			self.transcript.notice(
-				Tone::Warning,
+			let message = if caps.image {
 				stencil_i18n::tr!(
 					"app_prompts.left_out_other_can_t_take_too_large_or_too_many",
-					count = cut,
+					count = built.dropped,
 					agent = self.name()
-				),
-			);
+				)
+			} else {
+				stencil_i18n::tr!("app_prompts.doesn_t_take_images", agent = self.name())
+			};
+			self.transcript.notice(Tone::Warning, message);
 		}
 		built
 	}

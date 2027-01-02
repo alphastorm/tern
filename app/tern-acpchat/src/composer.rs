@@ -5,7 +5,7 @@
 
 use std::{
 	collections::VecDeque,
-	path::{Path, PathBuf},
+	path::PathBuf,
 	time::{Duration, Instant},
 };
 
@@ -30,6 +30,8 @@ pub enum Attachment {
 		data:    Vec<u8>,
 		/// Its MIME type (`image/png`).
 		mime:    String,
+		/// The source when pasted or dropped as a file, not as clipboard pixels.
+		path:    Option<PathBuf>,
 		/// Its thumbnail in Tern, uploaded once on paste and kept while queued or
 		/// restored.
 		preview: Option<Preview>,
@@ -62,20 +64,13 @@ pub struct Preview {
 impl Attachment {
 	/// `data` of type `mime`, not yet previewed.
 	pub const fn new(data: Vec<u8>, mime: String) -> Self {
-		Self::Image { data, mime, preview: None }
-	}
-
-	/// Attaches an existing audio, video or PDF file by absolute path.
-	pub fn media(path: &Path) -> Option<Self> {
-		let kind = FileType::from_path(path)?;
-		media_kind(kind)?;
-		(path.is_absolute() && path.is_file()).then(|| Self::Media { path: path.to_owned(), kind })
+		Self::Image { data, mime, path: None, preview: None }
 	}
 
 	/// Uploads the image to Tern for its chip; the bytes the agent gets stay
 	/// as pasted. An upload that fails leaves the plain pill.
 	pub fn upload_preview(&mut self, upload: impl FnOnce(Vec<u8>, &str) -> Option<String>) {
-		if let Self::Image { data, mime, preview } = self
+		if let Self::Image { data, mime, preview, .. } = self
 			&& let Some(blob) = upload(data.clone(), mime)
 		{
 			let size = stencil_image::info(data).ok().map(|i| (i.width, i.height));
@@ -124,6 +119,8 @@ pub struct Composer {
 	browse:      Browse,
 	history:     History,
 	attachments: Vec<(u64, Attachment)>,
+	/// The last native whole-draft edit before its paths became attachments.
+	native_text: Option<String>,
 }
 
 impl Composer {
@@ -141,6 +138,7 @@ impl Composer {
 			browse: Browse::new(),
 			history,
 			attachments: Vec::new(),
+			native_text: None,
 		}
 	}
 
@@ -369,27 +367,54 @@ impl Composer {
 		self.history.items()
 	}
 
-	/// Applies a native edit, turning dropped media paths into removable chips.
-	pub fn edit_draft(&mut self, edit: &Edit) {
+	/// Applies a native edit, turning dropped pictures and media into
+	/// attachments.
+	pub fn edit_draft(
+		&mut self,
+		edit: Edit,
+		images: bool,
+		upload: impl FnMut(Vec<u8>, &str) -> Option<String>,
+	) {
 		if edit.text.len() > 1
 			&& edit.len == len16(&self.text)
-			&& self.attach_paths_at(&edit.text, edit.from, edit.to)
+			&& self.attach_paths_at(&edit.text, edit.from, edit.to, images, upload)
 		{
+			if edit.from == 0 && edit.to == edit.len {
+				self.native_text = Some(edit.text);
+			}
 			return;
 		}
-		self.edit(edit);
+		self.edit(&edit);
 	}
 
-	/// Attaches pasted media and inserts other paths at the caret.
-	pub fn attach_paths(&mut self, text: &str) -> bool {
-		self.attach_paths_at(text, self.cursor, self.cursor)
+	/// A wake can send the full edit again, before Tern sees its attachments.
+	pub fn matches_native_send(&self, text: &str) -> bool {
+		self.text == text || self.native_text.as_deref() == Some(text)
 	}
 
-	fn attach_paths_at(&mut self, text: &str, from: usize, to: usize) -> bool {
-		let Some((files, rest)) = crate::prompt::media_paths(text) else {
+	/// Attaches pasted pictures and media and inserts other paths at the caret.
+	pub fn attach_paths(
+		&mut self,
+		text: &str,
+		images: bool,
+		upload: impl FnMut(Vec<u8>, &str) -> Option<String>,
+	) -> bool {
+		self.attach_paths_at(text, self.cursor, self.cursor, images, upload)
+	}
+
+	fn attach_paths_at(
+		&mut self,
+		text: &str,
+		from: usize,
+		to: usize,
+		images: bool,
+		mut upload: impl FnMut(Vec<u8>, &str) -> Option<String>,
+	) -> bool {
+		let Some((files, rest)) = crate::prompt::media_paths(text, images) else {
 			return false;
 		};
-		for file in files {
+		for mut file in files {
+			file.upload_preview(&mut upload);
 			self.attach(file);
 		}
 		if from != to || !rest.is_empty() {
@@ -551,8 +576,9 @@ impl Composer {
 	}
 
 	/// Marks a change for the next render.
-	const fn changed(&mut self) {
+	fn changed(&mut self) {
 		self.rev += 1;
+		self.native_text = None;
 	}
 }
 
@@ -599,17 +625,46 @@ mod tests {
 		let text = format!("'{}'", notes.display());
 		let mut composer = Composer::new(History::default());
 		composer.set("see this.", None);
-		composer.edit_draft(&Edit {
-			text: format!("{text} '{}'", pdf.display()),
-			from: 4,
-			to: 8,
-			len: 9,
-			..Edit::default()
-		});
+		composer.edit_draft(
+			Edit {
+				text: format!("{text} '{}'", pdf.display()),
+				from: 4,
+				to: 8,
+				len: 9,
+				..Edit::default()
+			},
+			true,
+			|_, _| None,
+		);
 		assert_eq!(composer.text, format!("see {text}."));
 		assert!(
 			matches!(composer.attachments(), [(_, Attachment::Media { path, .. })] if *path == pdf)
 		);
+	}
+
+	#[test]
+	fn a_pasted_path_list_attaches_the_picture_but_leaves_other_paths_as_text() {
+		let dir = tempfile::tempdir().unwrap();
+		let shot = dir.path().join("small.png");
+		let large = dir.path().join("large.png");
+		let gone = dir.path().join("gone.png");
+		stencil_image::write_png(&shot, 1, 1, &[Default::default()]).unwrap();
+		std::fs::copy(&shot, &large).unwrap();
+		std::fs::OpenOptions::new()
+			.write(true)
+			.open(&large)
+			.unwrap()
+			.set_len(tern_sdk::wire::MAX_BLOB as u64 + 1)
+			.unwrap();
+		let quote = |p: &std::path::Path| format!("'{}'", p.display());
+		let mut composer = Composer::new(History::default());
+		let prose = format!("{} shows the error", quote(&shot));
+		assert!(!composer.attach_paths(&prose, true, |_, _| unreachable!("not a file list")));
+
+		let other = format!("{} {}", quote(&large), quote(&gone));
+		assert!(composer.attach_paths(&format!("{other} {}", quote(&shot)), true, |_, _| None));
+		assert_eq!(composer.text, other);
+		assert_eq!(composer.attachments().len(), 1);
 	}
 
 	fn key(name: &str) -> Key {

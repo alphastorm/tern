@@ -25,7 +25,7 @@ use stencil_filetype::{
 	clipboard::{chat_offer, sniff_picture},
 };
 
-use crate::composer::Attachment;
+use crate::{composer::Attachment, prompt::FileAttachments};
 
 /// The `mime` of kitty's type listing.
 const LISTING: &str = ".";
@@ -39,6 +39,9 @@ pub enum PasteStep {
 	Write(Vec<u8>),
 	/// A pasted image or media file to attach to the composer.
 	Attach(Attachment),
+	/// A clipboard file list, to attach using the receiving agent's
+	/// capabilities.
+	Files(Vec<u8>),
 	/// Pasted text (newlines normalized to `\n`): insert it at the caret.
 	Text(String),
 }
@@ -206,7 +209,7 @@ impl Paste {
 					return Vec::new();
 				}
 				let Some(kind) = kind else {
-					return files(&String::from_utf8_lossy(&data));
+					return vec![PasteStep::Files(data)];
 				};
 				if kind == FileType::PlainText {
 					let text = String::from_utf8_lossy(&data)
@@ -248,10 +251,12 @@ fn clipboard_path(uri: &str) -> Option<String> {
 	crate::transcript::local_path(uri)
 }
 
-fn files(list: &str) -> Vec<PasteStep> {
-	let mut steps = Vec::new();
+/// Decodes a pasted file list, leaving unattachable paths for the draft.
+pub fn files(list: &[u8], images: bool) -> (Vec<Attachment>, String) {
+	let mut attachments = FileAttachments::new(images);
+	let mut files = Vec::new();
 	let mut rest = Vec::new();
-	for uri in list
+	for uri in String::from_utf8_lossy(list)
 		.lines()
 		.map(str::trim)
 		.filter(|s| !s.is_empty() && !s.starts_with('#'))
@@ -260,16 +265,13 @@ fn files(list: &str) -> Vec<PasteStep> {
 			rest.push(uri.to_owned());
 			continue;
 		};
-		if let Some(media) = Attachment::media(path.as_ref()) {
-			steps.push(PasteStep::Attach(media));
+		if let Some(file) = attachments.read(path.as_ref()) {
+			files.push(file);
 		} else {
 			rest.push(format!("'{}'", path.replace('\'', "'\\''")));
 		}
 	}
-	if !rest.is_empty() {
-		steps.push(PasteStep::Text(rest.join(" ")));
-	}
-	steps
+	(files, rest.join(" "))
 }
 
 #[cfg(test)]
@@ -301,10 +303,29 @@ mod tests {
 		)]);
 		let list = STANDARD.encode(format!("# files\r\n{uri}\r\nhttps://example.org/\r\n"));
 		paste.feed(format!("type=read:status=DATA:mime={key};{list}").as_bytes());
-		assert_eq!(paste.feed(b"type=read:status=DONE"), [
-			PasteStep::Attach(Attachment::Media { path, kind: FileType::Mp4 }),
-			PasteStep::Text("https://example.org/".into()),
-		]);
+		let steps = paste.feed(b"type=read:status=DONE");
+		let [PasteStep::Files(list)] = steps.as_slice() else {
+			panic!("the copied file list");
+		};
+		let (attachments, rest) = files(list, true);
+		assert_eq!(attachments, [Attachment::Media { path, kind: FileType::Mp4 }]);
+		assert_eq!(rest, "https://example.org/");
+	}
+
+	#[test]
+	fn a_copied_picture_file_stays_text_for_a_text_only_agent() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("a picture #1.png");
+		stencil_image::write_png(&path, 1, 1, &[Default::default()]).unwrap();
+		let uri = stencil_os::path::file_url(&path).unwrap();
+		let (pictures, rest) = files(uri.as_bytes(), false);
+		assert!(pictures.is_empty());
+		assert_eq!(rest, format!("'{}'", path.display()));
+		let (pictures, rest) = files(uri.as_bytes(), true);
+		assert!(
+			matches!(pictures.as_slice(), [Attachment::Image { path: Some(of), .. }] if *of == path)
+		);
+		assert!(rest.is_empty());
 	}
 
 	#[test]

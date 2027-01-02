@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### omp & agent chats
+
+- Paste or drop a picture file into an ACP chat to attach it as a card with a thumbnail
+
 ### Fixed
 
 #### Windows

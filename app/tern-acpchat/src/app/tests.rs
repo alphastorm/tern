@@ -20,9 +20,7 @@ use super::{
 	commands::{log_name, log_text, next_mode, next_value},
 	events::{owner, turn_is_ours},
 	input::{Escape, Shortcut, escape, plan_outcome, shortcut},
-	prompts::{
-		Gate, Lane, decoded_len, enqueue, limit_images, preempted_end, run_status, settled_of, taken,
-	},
+	prompts::{Gate, Lane, enqueue, preempted_end, run_status, settled_of, taken},
 	render::{legacy_current, placeholder},
 	requests::{Cancel, Pending, Scope, Sheet, withdrawn_error},
 	session::{
@@ -391,6 +389,102 @@ fn text_and_image_only_drafts_still_send_from_the_composer() {
 	}
 }
 
+fn picture_file(dir: &Path, name: &str) -> PathBuf {
+	let path = dir.join(name);
+	stencil_image::write_png(&path, 1, 1, &[Default::default()]).unwrap();
+	path
+}
+
+fn native_picture_edit(chat: &mut Chat, text: &str) {
+	chat.surface_event(json!({
+		"ev": "edit", "sf": SURFACE, "id": INPUT_ID,
+		"len": 0, "from": 0, "to": 0, "text": text, "cursor": text.encode_utf16().count(),
+	}));
+}
+
+#[test]
+fn a_text_only_chat_keeps_a_picture_path_in_its_draft_card_and_history() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+	let path = picture_file(&chat.app.launch.cwd, "a picture.png");
+	let text = format!("'{}'", path.display());
+	chat.app.render(&mut chat.ui);
+	native_picture_edit(&mut chat, &text);
+	assert_eq!(chat.app.draft.composer.text, text);
+	assert!(chat.app.draft.composer.attachments().is_empty());
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("enter")));
+	assert_eq!(chat.prompt_blocks(), [json!({"type": "text", "text": text})]);
+	assert!(chat.app.transcript.items().iter().any(|item| {
+		matches!(&item.entry, Entry::User(user) if user.text == text && user.images == 0)
+	}));
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("up")));
+	assert_eq!(chat.app.draft.composer.text, text);
+}
+
+#[test]
+fn a_wake_replay_submits_the_picture_once_and_consumes_remaining_draft_text() {
+	let mut chat = Chat::with(json!({
+		"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": true}},
+	}));
+	let path = picture_file(&chat.app.launch.cwd, "a picture.png");
+	let missing = format!("'{}'", chat.app.launch.cwd.join("missing.png").display());
+	let text = format!("'{}' {missing}", path.display());
+	chat.app.render(&mut chat.ui);
+	// Waking after Enter replays a whole edit, then sends the original text
+	// without waiting for a frame containing the picture card.
+	native_picture_edit(&mut chat, &text);
+	chat.surface_event(json!({"ev": "send", "sf": SURFACE, "id": INPUT_ID, "text": text}));
+	let blocks = chat.prompt_blocks();
+	assert_eq!(blocks.len(), 3);
+	assert_eq!(blocks[0], json!({"type": "text", "text": missing}));
+	assert_eq!(blocks[1]["type"], "image");
+	assert_eq!(blocks[2], json!({"type": "text", "text": path.to_string_lossy()}));
+	assert!(chat.app.draft.composer.text.is_empty());
+	assert!(chat.app.draft.composer.attachments().is_empty());
+}
+
+#[test]
+fn one_clipboard_file_list_leaves_its_twenty_first_picture_as_text() {
+	use stencil_encoding::base64::{Engine as _, STANDARD};
+
+	let mut chat = Chat::with(json!({
+		"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": true}},
+	}));
+	let paths = (0..21)
+		.map(|i| picture_file(&chat.app.launch.cwd, &format!("picture {i}.png")))
+		.collect::<Vec<_>>();
+	let list = paths
+		.iter()
+		.map(|p| stencil_os::path::file_url(p).unwrap())
+		.collect::<Vec<_>>()
+		.join("\r\n");
+	let key = STANDARD.encode("text/uri-list");
+	let encoded = STANDARD.encode(list);
+	for packet in [
+		"type=read:status=OK".to_owned(),
+		format!("type=read:status=DATA:mime={key}"),
+		"type=read:status=DONE".to_owned(),
+		format!("type=read:status=DATA:mime={key};{encoded}"),
+		"type=read:status=DONE".to_owned(),
+	] {
+		chat
+			.app
+			.input(&mut chat.ui, tern_sdk::Input::Clipboard(packet.into_bytes()));
+	}
+	let extra = format!("'{}'", paths[20].display());
+	assert_eq!(chat.app.draft.composer.text, extra);
+	assert_eq!(chat.app.draft.composer.attachments().len(), 20);
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("enter")));
+	let blocks = chat.prompt_blocks();
+	assert_eq!(blocks[0], json!({"type": "text", "text": extra}));
+	assert_eq!(blocks.iter().filter(|b| b["type"] == "image").count(), 20);
+}
+
 /// A steer of `prompt` out with the agent, `before` prompts queued ahead.
 fn steer(prompt: Queued, before: usize) -> Steer {
 	Steer { prompt, images: Vec::new(), media: Vec::new(), sent: Vec::new(), before }
@@ -591,46 +685,59 @@ fn auth_errors_and_gooses_missing_provider_open_the_sign_in_sheet() {
 
 #[test]
 fn images_past_the_agents_limits_stay_behind() {
-	// `bytes` a multiple of 3: unpadded base64.
-	let image = |bytes: usize| {
-		acp::ContentBlock::Image(acp::ImageContent::new("AAAA".repeat(bytes / 3), "image/png"))
+	use stencil_encoding::base64::{Engine as _, STANDARD};
+
+	let image = |bytes, preview| {
+		let mut image = crate::composer::Attachment::new(vec![0; bytes], "image/png".into());
+		image.upload_preview(|_, _| preview);
+		image
 	};
-	assert_eq!(decoded_len("AAAA"), 3);
-	assert_eq!(decoded_len("AAA="), 2);
-	assert_eq!(decoded_len("AA=="), 1);
-	let blocks = vec![
-		acp::ContentBlock::Text(acp::TextContent::new("look")),
-		image(9),
-		image(99),
-		image(21),
-		image(30),
-	];
 	let limits = ext::ImageLimits { max_bytes: Some(50), max_images: Some(2) };
-	let mut prompt = crate::prompt::Prompt {
-		blocks,
-		images: vec![None, Some("large".into()), Some("kept".into()), Some("extra".into())],
-		dropped: 0,
-		media: Vec::new(),
-	};
-	assert_eq!(limit_images(&mut prompt, &limits), 2);
+	let caps = acp::PromptCapabilities::new().image(true);
+	let prompt = crate::prompt::build(
+		"look",
+		Path::new("."),
+		vec![
+			image(1, None),
+			image(51, Some("large".into())),
+			image(50, Some("kept".into())),
+			image(30, Some("extra".into())),
+		],
+		&caps,
+		limits,
+	);
+	assert_eq!(prompt.dropped, 2);
 	assert_eq!(prompt.images, [None, Some("kept".into())]);
-	let blocks = prompt.blocks;
-	let kept: Vec<u64> = blocks
-		.iter()
-		.filter_map(|b| match b {
-			acp::ContentBlock::Image(i) => Some(decoded_len(&i.data)),
-			_ => None,
-		})
-		.collect();
-	assert_eq!(kept, [9, 21]);
-	assert_eq!(blocks.len(), 3);
-	let mut free = crate::prompt::Prompt {
-		blocks:  vec![image(9_999)],
-		images:  vec![None],
-		dropped: 0,
-		media:   Vec::new(),
-	};
-	assert_eq!(limit_images(&mut free, &ext::ImageLimits::default()), 0);
+	assert!(matches!(prompt.blocks.as_slice(),
+		[acp::ContentBlock::Text(text), acp::ContentBlock::Image(one), acp::ContentBlock::Image(large)]
+		if text.text == "look" && STANDARD.decode(&one.data).unwrap().len() == 1
+		&& STANDARD.decode(&large.data).unwrap().len() == 50));
+	let free = crate::prompt::build(
+		"",
+		Path::new("."),
+		vec![image(9_999, None)],
+		&caps,
+		ext::ImageLimits::default(),
+	);
+	assert!(matches!(free.blocks.as_slice(), [acp::ContentBlock::Image(_)]));
+	assert_eq!(free.dropped, 0);
+}
+
+#[test]
+fn picture_paths_are_unnumbered_and_only_sent_with_images_that_fit() {
+	let dir = tempfile::tempdir().unwrap();
+	let first = picture_file(dir.path(), "first.png");
+	let extra = picture_file(dir.path(), "extra.png");
+	let text = format!("'{}' '{}'", first.display(), extra.display());
+	let (files, rest) = crate::prompt::media_paths(&text, true).unwrap();
+	let caps = acp::PromptCapabilities::new().image(true);
+	let limits = ext::ImageLimits { max_images: Some(1), ..Default::default() };
+	let prompt = crate::prompt::build(&rest, dir.path(), files, &caps, limits);
+	assert_eq!(prompt.dropped, 1);
+	assert!(
+		matches!(prompt.blocks.as_slice(), [acp::ContentBlock::Image(_), acp::ContentBlock::Text(text)]
+		if text.text == first.to_string_lossy())
+	);
 }
 
 #[test]
@@ -1113,7 +1220,12 @@ impl Chat {
 	/// The user runs `act` with `value` on node `id`, as Tern reports it.
 	fn act(&mut self, id: &str, act: &str, value: Value) {
 		self.app.render(&mut self.ui);
-		let event = json!({"ev": "action", "sf": SURFACE, "id": id, "act": act, "value": value});
+		self.surface_event(
+			json!({"ev": "action", "sf": SURFACE, "id": id, "act": act, "value": value}),
+		);
+	}
+
+	fn surface_event(&mut self, event: Value) {
 		let bytes = format!("\x1b_tsp;e;{event}\x1b\\").into_bytes();
 		self.input.send(bytes).expect("the terminal");
 		let input = self
@@ -1122,7 +1234,7 @@ impl Chat {
 			.next(Some(Duration::ZERO))
 			.expect("reading the terminal")
 			.expect("the action");
-		assert!(matches!(input, tern_sdk::Input::Msg(..)), "nothing on {id} takes {act}");
+		assert!(matches!(input, tern_sdk::Input::Msg(..)), "nothing takes {event}");
 		self.app.input(&mut self.ui, input);
 	}
 
@@ -1287,6 +1399,15 @@ impl Chat {
 			let left = deadline.saturating_duration_since(Instant::now());
 			assert!(self.wakes.recv_timeout(left).is_ok(), "only {sent:?} went out");
 		}
+	}
+
+	fn prompt_blocks(&self) -> Vec<Value> {
+		let mut sent = self.wire_until(|m| m.iter().any(|m| m["method"] == "session/prompt"));
+		let prompt = sent
+			.iter_mut()
+			.find(|m| m["method"] == "session/prompt")
+			.unwrap();
+		std::mem::take(prompt["params"]["prompt"].as_array_mut().unwrap())
 	}
 
 	/// The methods sent to the agent, once `count` went out.
@@ -1798,7 +1919,13 @@ fn a_long_new_prompt_leaves_antigravity_less_of_the_earlier_messages() {
 	let mut earlier = |agent: &str, prompt: &str| {
 		chat.app.launch.agent.id = agent.to_owned();
 		let caps = acp::PromptCapabilities::new();
-		let new = crate::prompt::build(prompt, Path::new("."), Vec::new(), &caps);
+		let new = crate::prompt::build(
+			prompt,
+			Path::new("."),
+			Vec::new(),
+			&caps,
+			ext::ImageLimits::default(),
+		);
 		match chat.app.earlier_messages(&new).into_iter().next() {
 			Some(acp::ContentBlock::Text(history)) => history.text,
 			other => panic!("no text: {other:?}"),

@@ -8,13 +8,17 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use stencil_acp::acp::{
-	self, AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource,
-	EmbeddedResourceResource, ImageContent, ResourceLink, TextContent, TextResourceContents,
+use stencil_acp::{
+	acp::{
+		self, AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource,
+		EmbeddedResourceResource, ImageContent, ResourceLink, TextContent, TextResourceContents,
+	},
+	ext::ImageLimits,
 };
 use stencil_encoding::base64::{Engine as _, STANDARD};
 use stencil_filetype::{Class, FileType};
 use stencil_image::Format;
+use tern_sdk::wire::MAX_BLOB;
 
 use crate::{
 	composer::{Attachment, media_kind},
@@ -24,6 +28,9 @@ use crate::{
 /// The largest `@file` embedded as a text resource; bigger ones are linked.
 const EMBED_MAX: u64 = 256 * 1024;
 const AUDIO_MAX: u64 = 8 * 1024 * 1024;
+/// Reading beyond these bounds leaves the remaining paths in the draft.
+const PICTURE_BYTES: u64 = 32 * 1024 * 1024;
+const PICTURE_COUNT: usize = 20;
 
 /// A prompt's blocks and the attachments shown in the transcript.
 #[derive(Clone, Debug)]
@@ -32,7 +39,7 @@ pub struct Prompt {
 	pub blocks:  Vec<ContentBlock>,
 	/// One optional preview blob per image block, in send order.
 	pub images:  Vec<Option<String>>,
-	/// The images found but left out: the agent doesn't take images.
+	/// The images found but left out by the agent's capabilities or limits.
 	pub dropped: usize,
 	/// Audio, video and PDF chips in send order.
 	pub media:   Vec<model::Attachment>,
@@ -107,7 +114,8 @@ impl Prompt {
 /// - Each existing absolute path to a raster image supported by this build —
 ///   bare, backslash-escaped as Tern types dropped files, or quoted — and each
 ///   image attachment: an `image` when `caps.image`, else counted in
-///   [`Prompt::dropped`].
+///   [`Prompt::dropped`]. The agent's limits apply before encoding an image. An
+///   attached picture that is sent also sends its path.
 /// - Audio, video and PDF attachments and explicit `@path` mentions of them
 ///   become audio blocks, embedded resources or links according to `caps`.
 ///
@@ -118,6 +126,7 @@ pub fn build(
 	cwd: &Path,
 	attachments: Vec<Attachment>,
 	caps: &acp::PromptCapabilities,
+	limits: ImageLimits,
 ) -> Prompt {
 	let images_ok = caps.image;
 	let mut prompt =
@@ -170,27 +179,46 @@ pub fn build(
 			paths.push(file);
 		}
 	}
-	let typed = paths.iter().filter_map(|(path, kind)| {
-		let mime = kind.mime();
-		if !images_ok {
-			return Some(Attachment::new(Vec::new(), mime.to_owned()));
+	let mut files = FileAttachments::new(images_ok);
+	if images_ok && !paths.is_empty() {
+		// A path left in a pasted list must not bypass the budget at send time.
+		for attachment in &attachments {
+			if let Attachment::Image { data, path: Some(_), .. } = attachment {
+				files.bytes = files.bytes.saturating_sub(data.len() as u64);
+				files.pictures = files.pictures.saturating_sub(1);
+			}
 		}
-		match fs::read(path) {
-			Ok(data) => Some(Attachment::new(data, mime.to_owned())),
-			Err(error) => {
-				tracing::debug!(%error, path = %path.display(), "a typed image is unreadable");
-				None
-			},
-		}
-	});
+	} else if !images_ok {
+		prompt.dropped += paths.len();
+	}
+	let typed = paths
+		.iter()
+		.filter(|_| images_ok)
+		.filter_map(|(path, format)| {
+			let (data, kind) = files.picture(path, *format)?;
+			Some(Attachment::new(data, kind.mime().to_owned()))
+		});
 	for attachment in typed.chain(attachments) {
 		match attachment {
-			Attachment::Image { data, mime, preview } if images_ok => {
+			Attachment::Image { data, mime, path, preview } => {
+				if !images_ok
+					|| limits.max_bytes.is_some_and(|max| data.len() as u64 > max)
+					|| limits
+						.max_images
+						.is_some_and(|max| prompt.images.len() >= max)
+				{
+					prompt.dropped += 1;
+					continue;
+				}
 				let image = ImageContent::new(STANDARD.encode(data), mime);
 				prompt.blocks.push(ContentBlock::Image(image));
 				prompt.images.push(preview.map(|p| p.blob));
+				if let Some(path) = path {
+					prompt
+						.blocks
+						.push(ContentBlock::Text(TextContent::new(path.to_string_lossy())));
+				}
 			},
-			Attachment::Image { .. } => prompt.dropped += 1,
 			Attachment::Media { path, kind } => {
 				prompt.media(&path, kind, None, caps);
 			},
@@ -310,32 +338,97 @@ fn word(s: &str, mention: bool) -> Option<(String, usize)> {
 	Some((out, s.len()))
 }
 
-/// Splits a dropped path list into media attachments and remaining text.
-pub fn media_paths(text: &str) -> Option<(Vec<Attachment>, String)> {
+/// The file attachments from one paste or drop, with a shared picture budget.
+pub struct FileAttachments {
+	bytes:    u64,
+	pictures: usize,
+}
+
+impl FileAttachments {
+	/// Pictures need an agent that can take images; other media still attach.
+	pub const fn new(images: bool) -> Self {
+		Self { bytes: PICTURE_BYTES, pictures: if images { PICTURE_COUNT } else { 0 } }
+	}
+
+	/// Attaches a supported file by absolute path, within the remaining budget.
+	pub fn read(&mut self, path: &Path) -> Option<Attachment> {
+		if !path.is_absolute() {
+			return None;
+		}
+		let kind = FileType::from_path(path)?;
+		if media_kind(kind).is_some() {
+			return path
+				.is_file()
+				.then(|| Attachment::Media { path: path.to_owned(), kind });
+		}
+		let (data, kind) = self.picture(path, Format::from_file_type(kind)?)?;
+		Some(Attachment::Image {
+			data,
+			mime: kind.mime().to_owned(),
+			path: Some(path.to_owned()),
+			preview: None,
+		})
+	}
+
+	fn picture(&mut self, path: &Path, expected: Format) -> Option<(Vec<u8>, FileType)> {
+		if self.pictures == 0 {
+			return None;
+		}
+		let size = file_size(path)?;
+		if size > MAX_BLOB as u64 {
+			return None;
+		}
+		// Count even a non-picture read against the bounds. A file that grew
+		// since stat is rejected rather than reading past the reserved size.
+		self.bytes = self.bytes.checked_sub(size)?;
+		self.pictures -= 1;
+		let data = read_bounded(path, size, size)?;
+		let format = Format::sniff(&data).or_else(|| {
+			(expected.extension_only() && stencil_image::read_info(expected, &data).is_ok())
+				.then_some(expected)
+		})?;
+		Some((data, format.file_type()))
+	}
+}
+
+/// Splits a pasted or dropped path list into attachments and remaining text.
+pub fn media_paths(text: &str, images: bool) -> Option<(Vec<Attachment>, String)> {
 	let mut rest = text.trim();
 	if !rest.starts_with(['/', '\\', '\'', '"']) && !drive(rest) {
 		return None;
 	}
-	let mut files = Vec::new();
-	let mut other = Vec::new();
+	// Check that the whole edit is a path list before reading any pictures.
+	let mut paths = Vec::new();
 	while !rest.is_empty() {
 		let (path, len) = word(rest, false)?;
 		let raw = &rest[..len];
-		let path = Path::new(&path);
-		if let Some(file) = Attachment::media(path).or_else(|| Attachment::media(Path::new(raw))) {
-			files.push(file);
-		} else if path.is_absolute() || Path::new(raw).is_absolute() {
-			other.push(raw);
-		} else {
+		if !Path::new(&path).is_absolute() && !Path::new(raw).is_absolute() {
 			return None;
 		}
+		paths.push((path, raw));
 		rest = rest[len..].trim_start();
+	}
+	let mut files = Vec::new();
+	let mut other = Vec::new();
+	let mut attachments = FileAttachments::new(images);
+	for (path, raw) in paths {
+		if let Some(file) = attachments.read(Path::new(&path)).or_else(|| {
+			if path == raw {
+				None
+			} else {
+				attachments.read(Path::new(raw))
+			}
+		}) {
+			files.push(file);
+		} else {
+			other.push(raw);
+		}
 	}
 	(!files.is_empty()).then(|| (files, other.join(" ")))
 }
 
 /// `word` as an existing absolute image file, trailing punctuation allowed.
-fn file_path(word: &str) -> Option<(PathBuf, FileType)> {
+fn file_path(word: &str) -> Option<(PathBuf, Format)> {
 	let trimmed = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
 	std::iter::once(word)
 		.chain((trimmed != word).then_some(trimmed))
@@ -344,8 +437,8 @@ fn file_path(word: &str) -> Option<(PathBuf, FileType)> {
 			if !path.is_absolute() {
 				return None;
 			}
-			let kind = FileType::from_path(path)?;
-			(Format::from_file_type(kind).is_some() && path.is_file()).then(|| (path.to_owned(), kind))
+			let format = Format::from_file_type(FileType::from_path(path)?)?;
+			path.is_file().then(|| (path.to_owned(), format))
 		})
 }
 
@@ -358,6 +451,47 @@ mod tests {
 			ContentBlock::Image(image) => Some((&image.data, &image.mime_type)),
 			_ => None,
 		}
+	}
+
+	#[test]
+	fn a_picture_files_mime_follows_its_bytes_and_renamed_text_stays_text() {
+		let dir = tempfile::tempdir().unwrap();
+		let picture = dir.path().join("picture.jpg");
+		let notes = format!("'{}'", dir.path().join("notes.png").display());
+		stencil_image::write_png(&picture, 1, 1, &[Default::default()]).unwrap();
+		fs::write(dir.path().join("notes.png"), "These are my notes.").unwrap();
+		let (files, rest) = media_paths(&format!("{notes} '{}'", picture.display()), true).unwrap();
+		assert_eq!(rest, notes);
+		let caps = acp::PromptCapabilities::new().image(true);
+		let prompt = build(&rest, dir.path(), files, &caps, ImageLimits::default());
+		assert!(matches!(prompt.blocks.as_slice(),
+			[ContentBlock::Text(text), ContentBlock::Image(image), ContentBlock::Text(source)]
+			if text.text == rest && image.mime_type == "image/png" && source.text == picture.to_string_lossy()));
+	}
+
+	#[test]
+	fn one_drop_leaves_pictures_over_the_total_byte_limit_as_paths() {
+		let dir = tempfile::tempdir().unwrap();
+		let [first, second, extra] = ["first.png", "second.png", "extra.png"].map(|name| {
+			let path = dir.path().join(name);
+			stencil_image::write_png(&path, 1, 1, &[Default::default()]).unwrap();
+			path
+		});
+		for padded in [&first, &second] {
+			fs::OpenOptions::new()
+				.write(true)
+				.open(padded)
+				.unwrap()
+				.set_len(MAX_BLOB as u64)
+				.unwrap();
+		}
+		let extra = format!("'{}'", extra.display());
+		let drop = format!("'{}' '{}' {extra}", first.display(), second.display());
+		let (files, rest) = media_paths(&drop, true).unwrap();
+		assert_eq!(rest, extra);
+		assert!(matches!(files.as_slice(),
+			[Attachment::Image { path: Some(a), .. }, Attachment::Image { path: Some(b), .. }]
+			if *a == first && *b == second));
 	}
 
 	#[test]
@@ -381,9 +515,9 @@ mod tests {
 			video.display(),
 			root.join("voice.mp3").display()
 		);
-		let plain = build(&prose, root, Vec::new(), &caps);
+		let plain = build(&prose, root, Vec::new(), &caps, ImageLimits::default());
 		assert!(matches!(plain.blocks.as_slice(), [ContentBlock::Text(t)] if t.text == prose));
-		let prompt = build(text, root, Vec::new(), &caps);
+		let prompt = build(text, root, Vec::new(), &caps, ImageLimits::default());
 		assert!(matches!(&prompt.blocks[1], ContentBlock::Audio(a)
 			if a.mime_type == "audio/mpeg" && a.data == "SUQz"));
 		for (block, mime, data) in [
@@ -397,7 +531,8 @@ mod tests {
 		assert!(
 			matches!(&prompt.blocks[4], ContentBlock::ResourceLink(link) if link.name == "large.pdf")
 		);
-		let links = build(text, root, Vec::new(), &acp::PromptCapabilities::new());
+		let links =
+			build(text, root, Vec::new(), &acp::PromptCapabilities::new(), ImageLimits::default());
 		assert_eq!(links.media.len(), 4);
 		for (block, chip) in links.blocks[1..].iter().zip(&links.media) {
 			let ContentBlock::ResourceLink(link) = block else {
@@ -410,6 +545,7 @@ mod tests {
 			root,
 			Vec::new(),
 			&acp::PromptCapabilities::new().embedded_context(true),
+			ImageLimits::default(),
 		);
 		assert!(matches!(&blobs.blocks[1], ContentBlock::Resource(res)
 			if matches!(&res.resource, EmbeddedResourceResource::BlobResourceContents(b) if b.blob == "SUQz")));
@@ -423,7 +559,13 @@ mod tests {
 		fs::create_dir(root.join("dir")).unwrap();
 		fs::write(root.join("dir/a.mp3"), b"audio").unwrap();
 		fs::write(root.join("dira.mp3"), b"other").unwrap();
-		let prompt = build(r"@dir\a.mp3", root, Vec::new(), &acp::PromptCapabilities::new());
+		let prompt = build(
+			r"@dir\a.mp3",
+			root,
+			Vec::new(),
+			&acp::PromptCapabilities::new(),
+			ImageLimits::default(),
+		);
 		assert!(matches!(prompt.media.as_slice(), [file] if file.name == "dir/a.mp3"));
 	}
 
@@ -432,10 +574,33 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let root = fs::canonicalize(dir.path()).unwrap();
 		fs::create_dir(root.join("my shots")).unwrap();
-		fs::write(root.join("my shots/a b.png"), b"png").unwrap();
-		fs::write(root.join("c.JPG"), b"jpg").unwrap();
+		let mut png = Vec::new();
+		let mut jpeg = Vec::new();
+		stencil_image::encode_png(1, 1, &[Default::default()], &mut png).unwrap();
+		stencil_image::encode_jpeg(1, 1, &[Default::default()], 80, &mut jpeg).unwrap();
+		fs::write(root.join("my shots/a b.png"), &png).unwrap();
+		fs::write(root.join("c.JPG"), &jpeg).unwrap();
 		fs::write(root.join("vector.svg"), b"<svg/>").unwrap();
-		fs::write(root.join("photo.tiff"), b"tiff").unwrap();
+		// One uncompressed grayscale pixel. Each IFD entry has one inline value.
+		let mut tiff = b"II*\0\x08\0\0\0\x09\0".to_vec();
+		for (tag, kind, value) in [
+			(256u16, 3u16, 1u32),
+			(257, 3, 1),
+			(258, 3, 8),
+			(259, 3, 1),
+			(262, 3, 1),
+			(273, 4, 122),
+			(277, 3, 1),
+			(278, 3, 1),
+			(279, 4, 1),
+		] {
+			tiff.extend_from_slice(&tag.to_le_bytes());
+			tiff.extend_from_slice(&kind.to_le_bytes());
+			tiff.extend_from_slice(&1u32.to_le_bytes());
+			tiff.extend_from_slice(&value.to_le_bytes());
+		}
+		tiff.extend_from_slice(&[0; 5]);
+		fs::write(root.join("photo.tiff"), &tiff).unwrap();
 		fs::create_dir(root.join("src")).unwrap();
 		fs::write(root.join("src/main.rs"), b"fn main() {}").unwrap();
 		let escaped = root
@@ -454,7 +619,7 @@ mod tests {
 		);
 		let pasted = Attachment::new(b"gif".to_vec(), "image/gif".into());
 		let caps = acp::PromptCapabilities::new().image(true);
-		let prompt = build(&text, &root, vec![pasted.clone()], &caps);
+		let prompt = build(&text, &root, vec![pasted.clone()], &caps, ImageLimits::default());
 
 		let ContentBlock::Text(first) = &prompt.blocks[0] else {
 			panic!("the text comes first: {:?}", prompt.blocks);
@@ -472,14 +637,15 @@ mod tests {
 		assert_eq!(links, [("src/main.rs", uri.as_str())]);
 		let images: Vec<_> = prompt.blocks.iter().filter_map(image).collect();
 		assert_eq!(images, [
-			(STANDARD.encode(b"png").as_str(), "image/png"),
-			(STANDARD.encode(b"jpg").as_str(), "image/jpeg"),
-			(STANDARD.encode(b"tiff").as_str(), "image/tiff"),
+			(STANDARD.encode(png).as_str(), "image/png"),
+			(STANDARD.encode(jpeg).as_str(), "image/jpeg"),
+			(STANDARD.encode(tiff).as_str(), "image/tiff"),
 			(STANDARD.encode(b"gif").as_str(), "image/gif"),
 		]);
 		assert_eq!((prompt.images.len(), prompt.dropped), (4, 0));
 
-		let without = build(&text, &root, vec![pasted], &acp::PromptCapabilities::new());
+		let without =
+			build(&text, &root, vec![pasted], &acp::PromptCapabilities::new(), ImageLimits::default());
 		assert_eq!(without.blocks.iter().filter_map(image).count(), 0);
 		assert_eq!((without.images.len(), without.dropped), (0, 4));
 	}
@@ -496,7 +662,7 @@ mod tests {
 		let url = |rel: &str| format!("file://{}", root.join(rel).display());
 
 		let caps = acp::PromptCapabilities::new().embedded_context(true);
-		let prompt = build(text, &root, Vec::new(), &caps);
+		let prompt = build(text, &root, Vec::new(), &caps, ImageLimits::default());
 		assert!(matches!(&prompt.blocks[0], ContentBlock::Text(first) if first.text == text));
 		let ContentBlock::Resource(embedded) = &prompt.blocks[1] else {
 			panic!("the text file is embedded: {:?}", prompt.blocks);
@@ -518,7 +684,8 @@ mod tests {
 			.collect();
 		assert_eq!(links, ["big.txt", "blob.bin", "src"]);
 
-		let off = build(text, &root, Vec::new(), &acp::PromptCapabilities::new());
+		let off =
+			build(text, &root, Vec::new(), &acp::PromptCapabilities::new(), ImageLimits::default());
 		assert!(
 			off.blocks[1..]
 				.iter()

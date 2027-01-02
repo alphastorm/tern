@@ -90,6 +90,13 @@ default applies (for Antigravity, the model saved by `agy`). Tern never
 changes the agent's settings, and reopening a chat doesn't apply your last
 pick to it.
 
+Paste or drop a picture file into an ACP chat that accepts images to attach
+it as a card with a thumbnail, just like a copied screenshot. The agent
+gets the picture and its path. Each picture can be up to 16 MiB. One paste
+or drop can attach up to 20 pictures, with a total of 32 MiB. Paths stay as
+draft text when they exceed these limits, name a missing or non-picture
+file, appear in a sentence, or are pasted into a text-only chat.
+
 After one of these agents was updated, the next new chat with it opens with
 a **What's New** card: the release notes since the version you last used,
 folded by kind. Type `/changelog` to see the notes of the installed version

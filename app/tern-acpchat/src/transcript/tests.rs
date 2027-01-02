@@ -38,6 +38,7 @@ fn live_prompt_shows_previews_and_counts_only_missing_ones() {
 		Path::new("."),
 		vec![missing, pasted],
 		&acp::PromptCapabilities::new().image(true),
+		ext::ImageLimits::default(),
 	);
 	let mut t = Transcript::new();
 	t.submit_user(User::live("look".into(), prompt.images, 1_000));

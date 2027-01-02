@@ -955,7 +955,7 @@ mod tests {
 				.replace(' ', "\\ ")
 		});
 		let mut composer = Composer::new(crate::history::History::default());
-		composer.edit_draft(&Edit { text: paths.join(" "), ..Edit::default() });
+		composer.edit_draft(Edit { text: paths.join(" "), ..Edit::default() }, true, |_, _| None);
 		let render = |composer: &Composer| {
 			let nodes = dock_nodes(&Transcript::new(), composer);
 			let row = with_role(&nodes[0], "omp.composer.chips")[0];
@@ -977,11 +977,59 @@ mod tests {
 			dir.path(),
 			composer.take_attachments(),
 			&stencil_acp::acp::PromptCapabilities::new().audio(true),
+			stencil_acp::ext::ImageLimits::default(),
 		);
 		assert!(matches!(prompt.blocks.as_slice(), [stencil_acp::acp::ContentBlock::Audio(_)]));
 		let sent = view::attachment(&prompt.media[0], "sent".into());
 		assert_eq!(sent.props()["name"], "voice note.mp3");
 		assert_eq!(sent.props()["mime"], "audio/mpeg");
+	}
+
+	#[test]
+	fn a_dropped_picture_shows_its_thumbnail_and_sends_with_its_path() {
+		use stencil_acp::acp::{ContentBlock, PromptCapabilities};
+		use stencil_encoding::base64::{Engine as _, STANDARD};
+
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("a picture.png");
+		let mut png = Vec::new();
+		stencil_image::encode_png(2, 1, &[Default::default(); 2], &mut png).unwrap();
+		std::fs::write(&path, &png).unwrap();
+		let escaped = path
+			.to_string_lossy()
+			.replace('\\', "\\\\")
+			.replace(' ', "\\ ");
+		let mut composer = Composer::new(crate::history::History::default());
+		composer.edit_draft(Edit { text: escaped, ..Edit::default() }, true, |bytes, mime| {
+			assert_eq!(bytes, png);
+			assert_eq!(mime, "image/png");
+			Some("thumbnail".into())
+		});
+		assert!(composer.text.is_empty(), "the path should not be typed out in the draft");
+		let nodes = dock_nodes(&Transcript::new(), &composer);
+		let chip = with_role(&nodes[0], "omp.composer.chip")[0];
+		let picture = chip
+			.child_nodes()
+			.iter()
+			.find(|node| node.kind() == "image")
+			.expect("the dropped file's preview");
+		assert_eq!(picture.props()["blob"], "thumbnail");
+		assert_eq!(picture.props()["w"], 2);
+		assert_eq!(picture.props()["h"], 1);
+
+		let prompt = crate::prompt::build(
+			&composer.take(),
+			dir.path(),
+			composer.take_attachments(),
+			&PromptCapabilities::new().image(true),
+			stencil_acp::ext::ImageLimits::default(),
+		);
+		assert!(
+			matches!(prompt.blocks.as_slice(), [ContentBlock::Image(image), ContentBlock::Text(source)]
+			if image.data == STANDARD.encode(&png) && image.mime_type == "image/png"
+			&& source.text == path.to_string_lossy())
+		);
+		assert_eq!(prompt.images, [Some("thumbnail".into())]);
 	}
 
 	#[test]

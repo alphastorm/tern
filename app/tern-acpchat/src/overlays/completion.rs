@@ -409,8 +409,13 @@ mod tests {
 		let mut completion = Completion::default();
 		completion.update(&composer, &[], &[], &mut Files::default(), root);
 		assert!(completion.key_press(&Key::named("tab"), &mut composer));
-		let prompt =
-			crate::prompt::build(&composer.text, root, Vec::new(), &acp::PromptCapabilities::new());
+		let prompt = crate::prompt::build(
+			&composer.text,
+			root,
+			Vec::new(),
+			&acp::PromptCapabilities::new(),
+			stencil_acp::ext::ImageLimits::default(),
+		);
 		assert!(matches!(prompt.media.as_slice(), [file] if file.name == "a.mp3 notes.pdf"));
 	}
 
