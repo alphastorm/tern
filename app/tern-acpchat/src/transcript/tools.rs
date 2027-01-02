@@ -12,7 +12,17 @@ impl Transcript {
 			!tool.status.settled() || (tool.raw_output.is_none() && tool.content.is_empty())
 		});
 		if show {
-			self.with_tool(id, |tool| tool.live_output.get_or_insert_default().push_str(text));
+			use crate::agy::live::TAIL_BYTES;
+
+			let text = &text[text.ceil_char_boundary(text.len().saturating_sub(TAIL_BYTES))..];
+			self.with_tool(id, |tool| {
+				let output = tool.live_output.get_or_insert_default();
+				let excess = (output.len() + text.len()).saturating_sub(TAIL_BYTES);
+				if excess > 0 {
+					drop(output.drain(..output.ceil_char_boundary(excess)));
+				}
+				output.push_str(text);
+			});
 		}
 		show
 	}

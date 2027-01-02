@@ -17,7 +17,7 @@ versions (`src/changelog.rs`).
 
 #### omp & agent chats
 
-- Antigravity chats show what a command prints while it still runs, once it has run for some seconds; the newest line stands above the composer
+- Antigravity chats show a running command's recent output after a few seconds, with the newest line above the composer
 
 ### Changed
 

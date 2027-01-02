@@ -18,8 +18,10 @@ use stencil_thread::{Builder, Qos, Wake};
 use super::{directory, history, uuid};
 
 const LATENCY: Duration = Duration::from_millis(50);
-/// The most of a log that is read at once. Of a longer piece its end counts.
-const PIECE: u64 = 256 * 1024;
+/// The most command output kept for display. Older bytes give way first.
+pub(crate) const TAIL_BYTES: usize = 256 * 1024;
+/// Don't read more of the log than can be shown.
+const PIECE: u64 = TAIL_BYTES as u64;
 
 /// Follows the commands of one conversation until it is dropped.
 pub(crate) struct Live {
@@ -445,5 +447,41 @@ mod tests {
 		assert!(text.len() as u64 == PIECE && text.ends_with("end"));
 		assert_eq!(read, PIECE + 8);
 		assert_eq!(piece(&path, &mut read).expect("the log"), "");
+	}
+
+	#[test]
+	fn sustained_output_keeps_a_bounded_tail_of_whole_characters() {
+		use crate::view::tools::testkit::{apply, live};
+
+		let dir = tempfile::tempdir().expect("a folder");
+		let path = dir.path().join("task-1.log");
+		let mut log = File::create(&path).expect("a log");
+		let mut read = 0;
+		let mut transcript = live();
+		apply(&mut transcript, &[serde_json::json!({
+			"sessionUpdate": "tool_call", "toolCallId": CALL, "title": "./sweep",
+			"kind": "execute", "status": "in_progress",
+			"rawInput": {"CommandLine": "./sweep"},
+		})]);
+		let first = "a".repeat(TAIL_BYTES / 2 - "€".len());
+		let second = "β".repeat(TAIL_BYTES / 2 / "β".len());
+		let initial = format!("€{first}");
+		for text in [&initial, second.as_str(), "!"] {
+			log.write_all(text.as_bytes()).expect("another write");
+			let text = piece(&path, &mut read).expect("another read");
+			assert!(transcript.printed(CALL, &text));
+		}
+		let tail = transcript
+			.tool(CALL)
+			.and_then(|tool| tool.streamed_output())
+			.expect("the tail");
+		// One excess byte falls inside the initial three-byte character.
+		assert_eq!(tail.len(), TAIL_BYTES + 1 - "€".len());
+		assert_eq!(
+			tail
+				.strip_prefix(&first)
+				.and_then(|rest| rest.strip_prefix(&second)),
+			Some("!")
+		);
 	}
 }
