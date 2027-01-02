@@ -3306,6 +3306,33 @@ fn an_agent_without_quota_cannot_publish_unsolicited_limits() {
 }
 
 #[test]
+fn a_long_turn_reads_agys_limits_again_but_not_for_every_call() {
+	let mut chat =
+		Chat::opened(json!({"protocolVersion": 1, "agentInfo": {"name": "agy", "version": "1.6.1"}}));
+	chat.app.agent.spec = Some(stencil_acp::launch::Spec {
+		program: "missing-agent".into(),
+		args:    vec![],
+		env:     vec![],
+	});
+	let mut call = |id: &str| {
+		let call = json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": "ls",
+			"kind": "execute", "status": "in_progress"});
+		chat.update_in("s1", call);
+		let quota = &mut chat.app.agent.quota.agy;
+		let asked = quota.running();
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while quota.running() {
+			assert!(Instant::now() < deadline, "the run never ended");
+			assert_eq!(quota.take(), None);
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		asked
+	};
+	assert!(call("one"));
+	assert!(!call("two"), "it failed just now");
+}
+
+#[test]
 fn agy_quota_never_runs_the_command_for_old_clients_or_when_acp_can_answer() {
 	for (version, capabilities) in
 		[("1.6.0", json!({})), ("1.6.1", json!({"quota":{}})), ("1.6.1-preview", json!({}))]

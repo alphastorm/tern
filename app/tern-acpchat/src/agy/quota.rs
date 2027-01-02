@@ -20,21 +20,20 @@ use tokio::io::AsyncReadExt as _;
 
 const LIMIT: u64 = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How old the limits get before they are read again.
+const EVERY: Duration = Duration::from_mins(5);
 
 #[derive(Default)]
 pub(crate) struct Reader {
 	pending: Option<flume::Receiver<Option<QuotaStatus>>>,
 	last:    Option<Instant>,
+	/// When the last run began, whatever came of it.
+	asked:   Option<Instant>,
 }
 
 impl Reader {
 	pub(crate) fn start(&mut self, spec: &Spec, cwd: &Path, opened: bool, wake: Wake) {
-		if self.pending.is_some()
-			|| (!opened
-				&& self
-					.last
-					.is_some_and(|t| t.elapsed() < Duration::from_mins(5)))
-		{
+		if self.pending.is_some() || (!opened && self.last.is_some_and(|t| t.elapsed() < EVERY)) {
 			return;
 		}
 		let mut spec = spec.clone();
@@ -42,10 +41,17 @@ impl Reader {
 		let command = spec.command(cwd);
 		let (tx, rx) = flume::bounded(1);
 		self.pending = Some(rx);
+		self.asked = Some(Instant::now());
 		stencil_os::io(Qos::Utility).spawn(async move {
 			let _ = tx.send(run(command, TIMEOUT).await);
 			wake.wake();
 		});
+	}
+
+	/// Whether a turn has gone on long enough to read them again. A run that
+	/// failed counts: this is asked for every call the agent makes.
+	pub(crate) fn due(&self) -> bool {
+		self.pending.is_none() && self.asked.is_none_or(|t| t.elapsed() >= EVERY)
 	}
 
 	/// Forgets the run under way, whose account may be gone, and lets the next
@@ -53,6 +59,7 @@ impl Reader {
 	pub(crate) fn discard(&mut self) {
 		self.pending = None;
 		self.last = None;
+		self.asked = None;
 	}
 
 	pub(crate) fn take(&mut self) -> Option<QuotaStatus> {

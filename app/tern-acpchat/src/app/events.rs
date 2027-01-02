@@ -141,6 +141,10 @@ impl App {
 				if effect == transcript::Effect::Config {
 					self.refresh_config_overlay();
 				}
+				// A turn can outlast the limits read at its start by hours.
+				if agy_call.is_some() && self.agent.quota.agy.due() {
+					self.refresh_agy(false);
+				}
 				if let Some(id) = agy_call
 					&& let Some(call) = self.transcript.agy_launch(&id.0)
 				{
