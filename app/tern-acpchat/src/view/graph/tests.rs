@@ -342,6 +342,14 @@ fn a_chart_follows_its_table_and_keeps_the_rest() {
 }
 
 #[test]
+fn one_closing_line_after_a_table_leaves_it_its_chart() {
+	let text = format!("{TABLE}\nThat is all.");
+	let out = with_charts(&text, false, false);
+	assert_eq!(drawings(&out).len(), 1);
+	assert!(out.ends_with("\n```\n\nThat is all."), "{out}");
+}
+
+#[test]
 fn a_table_still_being_written_waits_for_its_end() {
 	assert!(matches!(with_charts(TABLE, true, false), Cow::Borrowed(_)));
 	let mut drawn = false;
