@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - Agent chats show what Spotlight kept out of a result: a star with the tokens saved, on the call and on the turn, as in omp chats
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
