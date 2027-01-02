@@ -344,19 +344,13 @@ fn job_row(tool: &crate::model::Tool, now: u64, hook: bool) -> Node<Msg> {
 				.truncate("end")
 				.wrap("none"),
 		)
-		.children(
-			tool
-				.term
-				.as_ref()
-				.and_then(|term| newest(&term.output))
-				.map(|line| {
-					ui::text(line)
-						.key("tail")
-						.role("omp.hud.job.tail")
-						.truncate("end")
-						.wrap("none")
-				}),
-		)
+		.children(tool.streamed_output().and_then(newest).map(|line| {
+			ui::text(line)
+				.key("tail")
+				.role("omp.hud.job.tail")
+				.truncate("end")
+				.wrap("none")
+		}))
 		.child(
 			ui::elapsed()
 				.key("time")

@@ -451,8 +451,8 @@ struct Run {
 	images:  bool,
 }
 
-/// The call's output: a client terminal's, else the `_meta` terminal
-/// channel's, else Claude's `stdout` / `stderr` (joined like its terminal
+/// The call's output: a client terminal's, else the streamed output,
+/// else Claude's `stdout` / `stderr` (joined like its terminal
 /// channel joins them), else Antigravity's ([`command_result`]), else the
 /// result text unless it failed (a failure's text is the error `node`
 /// shows).
@@ -466,8 +466,8 @@ fn run(tool: &Tool, cx: &Cx<'_>) -> Run {
 		return Run { output, exit, running, images: false };
 	}
 	let exit = tool.term.as_ref().and_then(|t| t.exit);
-	if let Some(buf) = tool.term.as_ref().filter(|t| !t.output.is_empty()) {
-		return Run { output: buf.output.clone(), exit, running, images: false };
+	if let Some(output) = tool.streamed_output() {
+		return Run { output: output.to_owned(), exit, running, images: false };
 	}
 	if let Some(response) = tool_response(tool) {
 		let part = |key: &str| {

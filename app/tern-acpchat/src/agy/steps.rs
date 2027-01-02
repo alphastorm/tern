@@ -311,8 +311,6 @@ pub(crate) fn set_result(tool: &mut Tool, text: &str, error: Option<String>, exi
 	if let Some(code) = exit {
 		tool.raw_output = Some(json!({ "output": text, "exit_code": code }));
 	}
-	// What the command printed while it ran is in there.
-	tool.term = None;
 	let error = error.filter(|error| !text.contains(error.as_str()));
 	tool.content = [Some(text.to_owned()), error]
 		.into_iter()
@@ -320,6 +318,9 @@ pub(crate) fn set_result(tool: &mut Tool, text: &str, error: Option<String>, exi
 		.filter(|text| !text.is_empty())
 		.map(|text| acp::ContentBlock::Text(acp::TextContent::new(text)).into())
 		.collect();
+	if tool.raw_output.is_some() || !tool.content.is_empty() {
+		tool.live_output = None;
+	}
 }
 
 /// The argument object is JSON, but each field is itself encoded as JSON.

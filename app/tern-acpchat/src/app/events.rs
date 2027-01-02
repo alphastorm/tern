@@ -240,9 +240,6 @@ impl App {
 					self.refresh_config_overlay();
 				}
 				let owed = agy_call.clone();
-				if let Some(id) = &agy_call {
-					self.transcript.drop_printed(&id.0);
-				}
 				if let Some(id) = agy_call
 					&& let Some(call) = self.transcript.agy_launch(&id.0)
 				{

@@ -1,7 +1,10 @@
 //! The times and tokens of a reopened Antigravity chat.
 
 use super::*;
-use crate::agy::history::tests::{SESSION, store};
+use crate::{
+	agy::history::tests::{SESSION, store},
+	view::tools::testkit::{all, render, tool},
+};
 
 /// A chat that reopened [`SESSION`], replayed as agy 1.6.7 does.
 fn reopened(home: &Path) -> Chat {
@@ -67,54 +70,70 @@ fn a_reopened_antigravity_chat_keeps_its_times_and_tokens() {
 }
 
 #[test]
-fn a_running_command_shows_what_it_prints_until_its_result_comes() {
-	// The call that `store` has as step 4.
-	const CALL: &str = "c71809f1-ae58-4aa7-826b-b88f827ffe80";
-	let home = tempfile::tempdir().expect("home");
-	store(home.path());
-	let mut chat =
-		Chat::opened(json!({"protocolVersion": 1, "agentInfo": {"name": "agy", "version": "1.6.7"}}));
-	chat.app.home = Some(home.path().to_owned());
-	chat.app.session.id = Some(acp::SessionId::new(SESSION));
-	chat.submit("sweep", Delivery::Interrupt);
+fn a_completed_command_leaves_jobs_before_its_logged_result_arrives() {
 	let output = |chat: &Chat| {
-		let tool = chat.app.transcript.tool(CALL).expect("the call");
-		tool.term.as_ref().map(|term| term.output.clone())
+		let nodes = render(&chat.app.transcript);
+		all(tool(&nodes, CALL), "ansi")
+			.first()?
+			.props()
+			.get("text")?
+			.as_str()
+			.map(str::to_owned)
 	};
-	chat.update_in(
-		SESSION,
-		json!({"sessionUpdate": "tool_call", "toolCallId": CALL, "title": "./sweep.sh",
-			"kind": "execute", "status": "in_progress",
-			"rawInput": {"toolName": "run_command", "CommandLine": "./sweep.sh"}}),
-	);
-	chat.app.poll(&mut chat.ui);
-	assert_eq!(output(&chat), None);
-	let tasks = home
-		.path()
-		.join(".gemini/antigravity-cli/brain")
-		.join(SESSION)
-		.join(".system_generated/tasks");
-	std::fs::create_dir_all(&tasks).expect("agy's folder");
-	std::fs::write(tasks.join("task-4.log"), "fold 1 of 5\r\n").expect("the log");
-	let deadline = Instant::now() + Duration::from_secs(20);
-	while output(&chat).is_none() {
-		assert!(Instant::now() < deadline, "nothing of the log came");
+	for logged in [true, false] {
+		let home = tempfile::tempdir().expect("home");
+		store(home.path());
+		let mut chat = Chat::agy();
+		chat.app.home = Some(home.path().to_owned());
+		chat.app.session.id = Some(acp::SessionId::new(SESSION));
+		let (tx, woken) = flume::bounded(1);
+		chat.app.tsp.waker.set(Wake::Channel(tx));
+		chat.submit("sweep", Delivery::Interrupt);
+		chat.update_in(
+			SESSION,
+			json!({"sessionUpdate": "tool_call", "toolCallId": CALL, "title": "./sweep.sh",
+				"kind": "execute", "status": "in_progress",
+				"rawInput": {"toolName": "run_command", "CommandLine": "./sweep.sh"}}),
+		);
+		let tasks = home
+			.path()
+			.join(format!(".gemini/antigravity-cli/brain/{SESSION}/.system_generated/tasks"));
+		std::fs::create_dir_all(&tasks).expect("agy's folder");
+		std::fs::write(tasks.join("task-4.log"), "fold 1 of 5\r\n").expect("the log");
 		chat.app.poll(&mut chat.ui);
-		std::thread::sleep(Duration::from_millis(1));
-	}
-	assert_eq!(output(&chat).as_deref(), Some("fold 1 of 5\r\n"));
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while output(&chat).is_none() {
+			woken.recv_deadline(deadline).expect("the command's output");
+			chat.app.poll(&mut chat.ui);
+		}
+		assert_eq!(output(&chat).as_deref(), Some("fold 1 of 5"));
+		assert_eq!(chat.app.transcript.jobs().next().map(|job| job.id.as_str()), Some(CALL));
 
-	let result =
-		"Duration: 12s\nCommand exited with code 0.\n\nCommand output:\nfold 1 of 5\r\nall done";
-	chat.update_in(
-		SESSION,
-		json!({"sessionUpdate": "tool_call_update", "toolCallId": CALL, "status": "completed",
-			"content": [{"type": "content", "content": {"type": "text", "text": result}}],
-			"rawOutput": {"output": result, "exit_code": 0}}),
-	);
-	assert_eq!(output(&chat), None, "the result says it all");
-	chat.app.poll(&mut chat.ui);
-	assert!(chat.app.session.live.is_none(), "no command runs any more");
+		let result = "Duration: 12s\nCommand exited with code 0.\n\nCommand output:\nall done";
+		let mut done =
+			json!({"sessionUpdate": "tool_call_update", "toolCallId": CALL, "status": "completed"});
+		if logged {
+			log(home.path(), &[json!({"type": "GENERIC", "step_index": 4, "status": "DONE",
+				"content": result, "exit_code": 0})]);
+		} else {
+			done["rawOutput"] = json!({"output": result, "exit_code": 0});
+			done["content"] =
+				json!([{"type": "content", "content": {"type": "text", "text": result}}]);
+		}
+		chat.update_in(SESSION, done);
+		assert!(chat.app.transcript.jobs().next().is_none(), "completed commands leave the dock");
+		if logged {
+			assert_eq!(output(&chat).as_deref(), Some("fold 1 of 5"));
+		}
+		chat.app.poll(&mut chat.ui);
+		assert!(chat.app.session.live.is_none(), "no command runs any more");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while chat.app.session.past.is_some() {
+			woken.recv_deadline(deadline).expect("the logged result");
+			chat.app.poll(&mut chat.ui);
+		}
+		assert_eq!(output(&chat).as_deref(), Some("all done"));
+	}
 }
 
 #[test]
