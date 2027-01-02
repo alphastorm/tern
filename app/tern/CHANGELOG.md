@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - **Antigravity's status line in chats**: the `statusLine` command from `agy`'s own settings shows its text in the composer bar of an Antigravity chat
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
