@@ -6,6 +6,8 @@ use std::{
 	ops::{Deref, Range},
 };
 
+use stencil_encoding::base64::{Engine as _, STANDARD};
+
 use super::*;
 use crate::agy;
 
@@ -781,6 +783,7 @@ impl Transcript {
 				self.with_tool(&tool, |tool| tool.images.insert(0, (0, id)));
 			}
 		}
+		let mut kept = false;
 		while read < PICTURES_AT_ONCE
 			&& let Some((entry, path)) = self.asked.pop()
 		{
@@ -793,6 +796,11 @@ impl Transcript {
 				continue;
 			};
 			read += bytes.len();
+			user.files.insert(
+				0,
+				acp::ContentBlock::Image(acp::ImageContent::new(STANDARD.encode(&bytes), mime)),
+			);
+			kept = true;
 			user.images += 1;
 			*rev += 1;
 			if drawable(&bytes, mime)
@@ -800,6 +808,9 @@ impl Transcript {
 			{
 				user.blobs.insert(0, id);
 			}
+		}
+		if kept {
+			self.trim_files();
 		}
 		!(self.pictures.is_empty() && self.asked.is_empty())
 	}

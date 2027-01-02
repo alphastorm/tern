@@ -965,6 +965,78 @@ fn a_reopened_antigravity_chat_shows_the_pictures_it_looked_at() {
 	}
 }
 
+#[test]
+fn rewinding_a_reopened_agy_chat_sends_the_pictures_that_went_with_earlier_prompts() {
+	use crate::agy::history::tests::{SESSION, store};
+
+	let home = tempfile::tempdir().expect("home");
+	store(home.path());
+	let brain = home
+		.path()
+		.join(".gemini/antigravity-cli/brain")
+		.join(SESSION);
+	let logs = brain.join(".system_generated/logs");
+	std::fs::create_dir_all(&logs).expect("agy's folders");
+	let copy = brain.join("media.png");
+	let mut png = Vec::new();
+	stencil_image::encode_png(1, 1, &[Default::default()], &mut png).expect("a PNG");
+	std::fs::write(&copy, &png).expect("agy's copy");
+	let prompt = json!({"type": "USER_INPUT", "step_index": 2, "content": "look",
+		"media": [{"mime_type": "image/png", "uri": copy}]});
+	let reply = json!({"type": "PLANNER_RESPONSE", "step_index": 3, "content": "nice",
+		"created_at": "2026-12-23T17:10:15-07:00"});
+	let next = json!({"type": "USER_INPUT", "step_index": 6, "content": "again"});
+	std::fs::write(logs.join("transcript_full.jsonl"), format!("{prompt}\n{reply}\n{next}\n"))
+		.expect("agy's log");
+
+	let mut chat = Chat::with(json!({"protocolVersion": 1,
+		"agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}}));
+	chat.app.home = Some(home.path().to_owned());
+	chat.app.session.id = None;
+	chat.app.launch.start = crate::Start::Resume(SESSION.to_owned());
+	chat.app.open_start();
+	for (role, text, id) in [
+		("user_message_chunk", "look", "step-2"),
+		("agent_message_chunk", "nice", "step-3"),
+		("user_message_chunk", "again", "step-6"),
+	] {
+		chat.update_in(
+			SESSION,
+			json!({"sessionUpdate": role, "messageId": id, "content": {"type": "text", "text": text}}),
+		);
+	}
+	chat.reply(|p| matches!(p, Pending::Load(_)), Ok(json!({})));
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while chat.app.session.past.is_some() {
+		chat.app.poll(&mut chat.ui);
+		assert!(Instant::now() < deadline, "the history worker never finished");
+		std::thread::yield_now();
+	}
+	chat.app.render(&mut chat.ui);
+
+	let next = (0..chat.app.transcript.items().len())
+		.find(|&i| chat.app.transcript.user_text(i) == Some("again"))
+		.expect("the second prompt");
+	chat.app.rewind(next);
+	chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s2"})));
+	chat.submit("edited", Delivery::Interrupt);
+	let sent = chat.wire_until(|sent| sent.iter().any(|m| m["method"] == "session/prompt"));
+	let blocks = sent
+		.iter()
+		.find(|m| m["method"] == "session/prompt")
+		.unwrap()["params"]["prompt"]
+		.as_array()
+		.unwrap();
+	let images: Vec<_> = blocks
+		.iter()
+		.filter(|block| block["type"] == "image")
+		.collect();
+	assert_eq!(images.len(), 1, "{blocks:?}");
+	assert_eq!(images[0]["mimeType"], "image/png");
+	let data = images[0]["data"].as_str().unwrap();
+	assert_eq!(stencil_encoding::base64::decode_forgiving(data.as_bytes()).unwrap(), png);
+}
+
 /// The reply that opens a TSP session.
 const HELLO: &[u8] = b"\x1b_tsp;r;{\"r\":\"hello\",\"v\":1,\"credits\":2}\x1b\\";
 
