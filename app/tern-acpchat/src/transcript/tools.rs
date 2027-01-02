@@ -4,14 +4,17 @@
 use super::*;
 
 impl Transcript {
-	/// Call `id`, a command that still runs, printed `text`: its agent sends the
-	/// output only once the command has ended. Whether it does still run.
+	/// Show a piece of the command log, including the final read after a
+	/// status-only completion. Once there is a result it takes precedence.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	pub(crate) fn printed(&mut self, id: &str, text: &str) -> bool {
-		let running = self.tool(id).is_some_and(|tool| !tool.status.settled());
-		if running {
+		let show = self.tool(id).is_some_and(|tool| {
+			!tool.status.settled() || (tool.raw_output.is_none() && tool.content.is_empty())
+		});
+		if show {
 			self.with_tool(id, |tool| tool.live_output.get_or_insert_default().push_str(text));
 		}
-		running
+		show
 	}
 
 	/// Runs `f` on call `id`, bumping its entry's revision (and its

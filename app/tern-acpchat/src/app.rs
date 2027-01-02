@@ -408,6 +408,7 @@ struct SessionState {
 	/// What agy itself keeps of the open Antigravity chat, on its way.
 	past:     Option<Reading>,
 	/// What Antigravity's running commands print, while there are any.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	live:     Option<crate::agy::live::Live>,
 	/// Where the looks after the last two turns ended in agy's log. The next
 	/// one starts at the older: the newer may have passed what belongs to calls

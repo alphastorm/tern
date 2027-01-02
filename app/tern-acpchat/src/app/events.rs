@@ -87,6 +87,7 @@ impl App {
 			}
 		}
 		self.take_past();
+		#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 		self.take_printed();
 		if changed && self.overlays.contains(Roster::KEY) {
 			self
@@ -100,18 +101,41 @@ impl App {
 
 	/// Shows what Antigravity's commands print while they run, which it doesn't
 	/// send before they end.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	fn take_printed(&mut self) {
-		if !self.agy() || self.transcript.jobs().next().is_none() {
+		if !self.agy() || self.session.opening.is_some() {
 			self.session.live = None;
 			return;
 		}
+		let running =
+			|job: &crate::model::Tool| job.status == ToolStatus::Running && job.parent.is_none();
 		if self.session.live.is_none()
 			&& let (Some(home), Some(id)) = (&self.home, &self.session.id)
+			&& self.transcript.jobs().any(running)
 		{
 			self.session.live = agy::live::Live::follow(home, &id.0, self.wake());
 		}
-		for (call, text) in self.session.live.iter().flat_map(agy::live::Live::printed) {
+		let Some(live) = &mut self.session.live else {
+			return;
+		};
+		live.track(
+			self
+				.transcript
+				.jobs()
+				.filter(|job| running(job))
+				.map(|job| job.id.as_str()),
+			|id| {
+				self
+					.transcript
+					.tool(id)
+					.is_some_and(|t| t.raw_output.is_none() && t.content.is_empty())
+			},
+		);
+		for (call, text) in live.printed() {
 			self.screen.dirty |= self.transcript.printed(&call, &text);
+		}
+		if live.idle() {
+			self.session.live = None;
 		}
 	}
 
@@ -238,6 +262,10 @@ impl App {
 				}
 				if effect == transcript::Effect::Config {
 					self.refresh_config_overlay();
+				}
+				#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+				if agy_call.is_some() {
+					self.take_printed();
 				}
 				let owed = agy_call.clone();
 				if let Some(id) = agy_call

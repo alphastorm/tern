@@ -318,27 +318,52 @@ fn next_line(root: &Path, session: &str, past: &mut Past) -> io::Result<bool> {
 /// The steps of conversation `session` from `first` on, in order; those that
 /// say no time are left out.
 fn steps(home: &Path, session: &str, first: u64) -> io::Result<Vec<Record>> {
+	let db = database(home, session)?;
+	query(&db, first).map_err(io::Error::other)
+}
+
+fn database(home: &Path, session: &str) -> io::Result<PathBuf> {
+	if !uuid(session) {
+		return Err(io::ErrorKind::InvalidInput.into());
+	}
 	let db = directory(home.to_owned(), &[".gemini", "antigravity-cli", "conversations"])?
 		.join(format!("{session}.db"));
 	if !db.symlink_metadata()?.is_file() {
 		return Err(io::ErrorKind::InvalidInput.into());
 	}
-	query(&db, first).map_err(io::Error::other)
+	Ok(db)
 }
 
-/// The tool call that step `step` of conversation `session` ran.
-pub(super) fn call(home: &Path, session: &str, step: u64) -> Option<String> {
-	if !uuid(session) {
-		return None;
+/// The step that ran an active call, usually near the end of the conversation.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(super) fn step_for_call(home: &Path, session: &str, call: &str) -> Option<u64> {
+	let db = database(home, session).ok()?;
+	let conn = connect(&db).ok()?;
+	let mut stmt = conn
+		.prepare("SELECT idx, metadata FROM steps WHERE instr(metadata, ?1) > 0 ORDER BY idx DESC")
+		.ok()?;
+	let mut rows = stmt.query([call.as_bytes()]).ok()?;
+	while let Some(row) = rows.next().ok()? {
+		let meta = row.get_ref(1).ok()?.as_blob().ok()?;
+		if Metadata::decode(meta)
+			.ok()
+			.and_then(|meta| meta.tool_call)
+			.is_some_and(|tool| tool.id == call)
+		{
+			return u64::try_from(row.get::<_, i64>(0).ok()?).ok();
+		}
 	}
-	let stored = steps(home, session, step).ok()?;
-	let ran = stored.into_iter().find(|record| record.index == step)?;
-	(!ran.call.is_empty()).then_some(ran.call)
+	None
+}
+
+fn connect(db: &Path) -> rusqlite::Result<Connection> {
+	let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+	conn.busy_timeout(Duration::from_secs(1))?;
+	Ok(conn)
 }
 
 fn query(db: &Path, first: u64) -> rusqlite::Result<Vec<Record>> {
-	let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-	conn.busy_timeout(Duration::from_secs(1))?;
+	let conn = connect(db)?;
 	let mut stmt = conn.prepare(
 		"SELECT idx, step_type, COALESCE(metadata, X'') FROM steps WHERE idx >= ? ORDER BY idx",
 	)?;
@@ -421,14 +446,16 @@ pub mod tests {
 	}
 
 	#[test]
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	fn a_non_uuid_session_cannot_resolve_a_tool_call() {
+		let id = "c71809f1-ae58-4aa7-826b-b88f827ffe80";
 		let home = tempfile::tempdir().expect("home");
 		store(home.path());
-		assert!(call(home.path(), SESSION, 4).is_some());
+		assert_eq!(step_for_call(home.path(), SESSION, id), Some(4));
 		let dir = home.path().join(".gemini/antigravity-cli/conversations");
 		std::fs::rename(dir.join(format!("{SESSION}.db")), dir.join("not-a-uuid.db"))
 			.expect("the same database under the invalid name");
-		assert_eq!(call(home.path(), "not-a-uuid", 4), None);
+		assert_eq!(step_for_call(home.path(), "not-a-uuid", id), None);
 	}
 
 	#[test]

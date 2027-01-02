@@ -4,32 +4,39 @@
 //! writes what it prints to `tasks/task-<step>.log` of the conversation.
 
 use std::{
+	collections::HashMap,
 	fs::{self, File},
 	io::{self, Read as _, Seek as _, SeekFrom},
 	path::{Path, PathBuf},
-	sync::{Arc, Weak},
-	thread,
-	time::{Duration, SystemTime},
+	time::Duration,
 };
 
 use flume::{Receiver, Sender};
-use stencil_hash::HashMap;
+use stencil_os::watch::{self, Event, FileWatch};
 use stencil_thread::{Builder, Qos, Wake};
 
 use super::{directory, history, uuid};
 
-/// How often the logs are looked at.
-const LOOK: Duration = Duration::from_millis(500);
-/// A log that was last written this long before the first look is of a command
-/// that ended.
-const OLD: Duration = Duration::from_mins(10);
+const LATENCY: Duration = Duration::from_millis(50);
 /// The most of a log that is read at once. Of a longer piece its end counts.
 const PIECE: u64 = 256 * 1024;
 
 /// Follows the commands of one conversation until it is dropped.
 pub(crate) struct Live {
-	printed: Receiver<(String, String)>,
-	_open:   Arc<()>,
+	requests: Sender<Request>,
+	reports:  Receiver<Report>,
+	calls:    HashMap<String, bool>,
+	flushing: usize,
+}
+
+enum Request {
+	Start(String),
+	Finish { call: String, flush: bool },
+}
+
+enum Report {
+	Output(String, String),
+	Flushed,
 }
 
 impl Live {
@@ -37,104 +44,251 @@ impl Live {
 		if !uuid(session) {
 			return None;
 		}
-		let (tx, printed) = flume::unbounded();
-		let open = Arc::new(());
-		let (home, session, followed) = (home.to_owned(), session.to_owned(), Arc::downgrade(&open));
+		let (requests, rx) = flume::unbounded();
+		let (tx, reports) = flume::unbounded();
+		let (home, session) = (home.to_owned(), session.to_owned());
 		Builder::new("acp-agy-live", Qos::Utility)
-			.spawn(move || follow(&home, &session, &followed, &tx, &wake))
+			.spawn(move || follow(&home, &session, &rx, &tx, &wake))
 			.ok()?;
-		Some(Self { printed, _open: open })
+		Some(Self { requests, reports, calls: HashMap::new(), flushing: 0 })
 	}
 
-	/// What was printed since the last call: each time the id of the tool call
-	/// and a piece of its output.
-	pub(crate) fn printed(&self) -> impl Iterator<Item = (String, String)> {
-		self.printed.try_iter()
+	/// Watch only the running calls. One without a result gets a final read.
+	pub(crate) fn track<'a>(
+		&mut self,
+		running: impl Iterator<Item = &'a str>,
+		flush: impl Fn(&str) -> bool,
+	) {
+		for call in running {
+			if let Some(seen) = self.calls.get_mut(call) {
+				*seen = true;
+			} else {
+				let call = call.to_owned();
+				let _ = self.requests.send(Request::Start(call.clone()));
+				self.calls.insert(call, true);
+			}
+		}
+		self.calls.retain(|call, seen| {
+			if std::mem::take(seen) {
+				return true;
+			}
+			let flush = flush(call);
+			if self
+				.requests
+				.send(Request::Finish { call: call.clone(), flush })
+				.is_ok()
+				&& flush
+			{
+				self.flushing += 1;
+			}
+			false
+		});
+	}
+
+	/// Pieces ready to display, in the order they were read.
+	pub(crate) fn printed(&mut self) -> impl Iterator<Item = (String, String)> + '_ {
+		self.reports.try_iter().filter_map(|report| match report {
+			Report::Output(call, text) => Some((call, text)),
+			Report::Flushed => {
+				self.flushing -= 1;
+				None
+			},
+		})
+	}
+
+	pub(crate) fn idle(&self) -> bool {
+		self.calls.is_empty() && (self.flushing == 0 || self.reports.is_disconnected())
 	}
 }
 
 /// How far the log of one command is read.
 struct Log {
-	call: String,
+	path: PathBuf,
 	read: u64,
+}
+
+struct Tail<'a> {
+	home:    &'a Path,
+	session: &'a str,
+	files:   FileWatch,
+	db:      PathBuf,
+	wal:     PathBuf,
+	// `None` while agy hasn't stored the step for a running call.
+	logs:    HashMap<String, Option<Log>>,
+}
+
+impl<'a> Tail<'a> {
+	fn new(home: &'a Path, session: &'a str, changed: Sender<Vec<Event>>) -> io::Result<Self> {
+		let files = watch::files(LATENCY, move |events| {
+			let _ = changed.send(events);
+		})?;
+		let db = home
+			.join(".gemini/antigravity-cli/conversations")
+			.join(format!("{session}.db"));
+		let wal = db.with_extension("db-wal");
+		Ok(Self { home, session, files, db, wal, logs: HashMap::new() })
+	}
+
+	fn start(&mut self, call: String, tx: &Sender<Report>) -> bool {
+		// Subscribe before looking up the step. The database and its WAL can
+		// change independently.
+		self.files.add(&self.db);
+		self.files.add(&self.wal);
+		let mut log = Log::of(self.home, self.session, &call);
+		let news = log
+			.as_mut()
+			.is_some_and(|log| log.watch_and_read(&self.files, self.home, &call, tx));
+		self.logs.insert(call, log);
+		self.unwatch_database();
+		news
+	}
+
+	fn finish(&mut self, call: &str, flush: bool, tx: &Sender<Report>) -> bool {
+		let Some(log) = self.logs.remove(call) else {
+			return false;
+		};
+		if let Some(log) = &log {
+			self.files.remove(&log.path);
+		}
+		self.unwatch_database();
+		if flush {
+			// The completion can beat the notification of the last write.
+			if let Some(mut log) = log.or_else(|| Log::of(self.home, self.session, call)) {
+				log.emit(self.home, call, tx);
+			}
+			return tx.send(Report::Flushed).is_ok();
+		}
+		false
+	}
+
+	fn changed(&mut self, events: &[Event], tx: &Sender<Report>) -> bool {
+		let touched = |path: &Path| {
+			events.iter().any(|event| match event {
+				Event::File(file) => file == path,
+				Event::Rescan(root) => path.starts_with(root),
+				_ => false,
+			})
+		};
+		let stored = touched(&self.db) || touched(&self.wal);
+		let mut news = false;
+		for (call, log) in &mut self.logs {
+			if let Some(log) = log {
+				if touched(&log.path) {
+					news |= log.emit(self.home, call, tx);
+				}
+			} else if stored && let Some(mut found) = Log::of(self.home, self.session, call) {
+				news |= found.watch_and_read(&self.files, self.home, call, tx);
+				*log = Some(found);
+			}
+		}
+		if stored {
+			self.unwatch_database();
+		}
+		news
+	}
+
+	fn unwatch_database(&self) {
+		if self.logs.values().all(Option::is_some) {
+			self.files.remove(&self.db);
+			self.files.remove(&self.wal);
+		}
+	}
 }
 
 fn follow(
 	home: &Path,
 	session: &str,
-	followed: &Weak<()>,
-	tx: &Sender<(String, String)>,
+	requests: &Receiver<Request>,
+	tx: &Sender<Report>,
 	wake: &Wake,
 ) {
-	let begun = SystemTime::now();
-	// By step; `None` for a command that isn't running any more.
-	let mut logs: HashMap<u64, Option<Log>> = HashMap::default();
-	while followed.strong_count() > 0 {
-		let mut news = false;
-		for (step, path) in tasks(home, session) {
-			let log = match logs.get_mut(&step) {
-				Some(None) => continue,
-				Some(Some(log)) => log,
-				None => {
-					let old = path
-						.metadata()
-						.and_then(|meta| meta.modified())
-						.is_ok_and(|at| begun.duration_since(at).is_ok_and(|age| age > OLD));
-					let log = if old {
-						None
-					} else if let Some(call) = history::call(home, session, step) {
-						Some(Log { call, read: 0 })
-					} else {
-						// agy hasn't stored the step yet.
-						continue;
-					};
-					match logs.entry(step).or_insert(log) {
-						Some(log) => log,
-						None => continue,
-					}
-				},
-			};
-			match piece(&path, &mut log.read) {
-				Ok(text) if text.is_empty() => {},
-				Ok(text) => news |= tx.send((log.call.clone(), text)).is_ok(),
-				Err(error) => {
-					tracing::debug!(%error, "cannot read what a command of Antigravity prints");
-				},
-			}
-		}
+	let (changed, events) = flume::unbounded();
+	let Ok(mut tail) = Tail::new(home, session, changed) else {
+		return;
+	};
+	enum In {
+		Request(Request),
+		Events(Vec<Event>),
+	}
+	while let Some(input) = flume::Selector::new()
+		.recv(requests, |msg| msg.ok().map(In::Request))
+		.recv(&events, |msg| msg.ok().map(In::Events))
+		.wait()
+	{
+		let news = match input {
+			In::Request(Request::Start(call)) => tail.start(call, tx),
+			In::Request(Request::Finish { call, flush }) => tail.finish(&call, flush, tx),
+			In::Events(events) => tail.changed(&events, tx),
+		};
 		if news {
 			wake.wake();
 		}
-		thread::sleep(LOOK);
 	}
 }
 
-/// The logs of conversation `session`, each with the step that ran the command.
-fn tasks(home: &Path, session: &str) -> Vec<(u64, PathBuf)> {
-	let parts = [".gemini", "antigravity-cli", "brain", session, ".system_generated", "tasks"];
-	// There is no such folder before the first one.
-	let Ok(entries) = directory(home.to_owned(), &parts).and_then(fs::read_dir) else {
-		return Vec::new();
-	};
-	entries
-		.flatten()
-		.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-		.filter_map(|entry| {
-			let name = entry.file_name();
-			let step = name.to_str()?.strip_prefix("task-")?.strip_suffix(".log")?;
-			Some((step.parse().ok()?, entry.path()))
-		})
-		.collect()
+impl Log {
+	fn of(home: &Path, session: &str, call: &str) -> Option<Self> {
+		let step = history::step_for_call(home, session, call)?;
+		let parts = [".gemini", "antigravity-cli", "brain", session, ".system_generated", "tasks"];
+		let tasks = match directory(home.to_owned(), &parts) {
+			Ok(tasks) => tasks,
+			Err(error) if error.kind() == io::ErrorKind::NotFound => {
+				let mut tasks = home.to_owned();
+				tasks.extend(parts);
+				tasks
+			},
+			Err(_) => return None,
+		};
+		let path = tasks.join(format!("task-{step}.log"));
+		if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+			return None;
+		}
+		Some(Self { path, read: 0 })
+	}
+
+	fn watch_and_read(
+		&mut self,
+		files: &FileWatch,
+		home: &Path,
+		call: &str,
+		tx: &Sender<Report>,
+	) -> bool {
+		// The first (or all) of the bytes can be there before registration.
+		files.add(&self.path);
+		self.emit(home, call, tx)
+	}
+
+	fn emit(&mut self, home: &Path, call: &str, tx: &Sender<Report>) -> bool {
+		if self
+			.path
+			.ancestors()
+			.skip(1)
+			.take_while(|&dir| dir != home)
+			.any(|dir| !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+		{
+			return false;
+		}
+		match piece(&self.path, &mut self.read) {
+			Ok(text) if !text.is_empty() => tx.send(Report::Output(call.to_owned(), text)).is_ok(),
+			Ok(_) => false,
+			Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+			Err(error) => {
+				tracing::debug!(%error, "cannot read what a command of Antigravity prints");
+				false
+			},
+		}
+	}
 }
 
 /// What log `path` got after its first `read` bytes, without a character that
 /// is only half there.
 fn piece(path: &Path, read: &mut u64) -> io::Result<String> {
-	let mut file = File::open(path)?;
-	let size = file.metadata()?.len();
-	if size <= *read {
+	let meta = fs::symlink_metadata(path)?;
+	let size = meta.len();
+	if !meta.is_file() || size <= *read {
 		return Ok(String::new());
 	}
+	let mut file = File::open(path)?;
 	let from = (*read).max(size.saturating_sub(PIECE));
 	file.seek(SeekFrom::Start(from))?;
 	let mut bytes = Vec::new();
@@ -154,6 +308,15 @@ mod tests {
 
 	use super::*;
 
+	const CALL: &str = "c71809f1-ae58-4aa7-826b-b88f827ffe80";
+
+	fn task(home: &Path) -> PathBuf {
+		home
+			.join(".gemini/antigravity-cli/brain")
+			.join(history::tests::SESSION)
+			.join(".system_generated/tasks/task-4.log")
+	}
+
 	#[test]
 	fn a_non_uuid_session_cannot_start_a_live_log_worker() {
 		let home = tempfile::tempdir().expect("home");
@@ -165,49 +328,111 @@ mod tests {
 	fn a_commands_log_is_read_as_it_grows() {
 		let home = tempfile::tempdir().expect("home");
 		history::tests::store(home.path());
-		let brain = home
-			.path()
-			.join(".gemini/antigravity-cli/brain")
-			.join(history::tests::SESSION);
-		let (tx, woken) = flume::unbounded();
-		let live =
-			Live::follow(home.path(), history::tests::SESSION, Wake::Channel(tx)).expect("a thread");
-		let next = || {
-			let deadline = Instant::now() + Duration::from_secs(30);
-			loop {
-				woken.recv_deadline(deadline).expect("more output");
-				let printed: Vec<_> = live.printed().collect();
-				if !printed.is_empty() {
-					return printed;
+		let (changed, events) = flume::unbounded();
+		let mut tail = Tail::new(home.path(), history::tests::SESSION, changed).expect("a watch");
+		let (tx, reports) = flume::unbounded();
+		tail.start(CALL.to_owned(), &tx);
+		let mut next = |expected: &str| {
+			let deadline = Instant::now() + Duration::from_secs(4);
+			let mut output = String::new();
+			while output.len() < expected.len() {
+				let batch = events
+					.recv_deadline(deadline)
+					.expect("a change to the command log");
+				tail.changed(&batch, &tx);
+				for report in reports.try_iter() {
+					let Report::Output(call, text) = report else {
+						panic!("the call still runs");
+					};
+					assert_eq!(call, CALL);
+					output.push_str(&text);
 				}
 			}
+			assert_eq!(output, expected);
 		};
-		let tasks = brain.join(".system_generated/tasks");
-		fs::create_dir_all(&tasks).expect("agy's folder");
-		// Step 4 ran the call, 99 isn't stored.
-		fs::write(tasks.join("task-99.log"), "nobody's").expect("a log");
-		let mut log = File::create(tasks.join("task-4.log")).expect("a log");
+		let path = task(home.path());
+		fs::create_dir_all(path.parent().expect("tasks")).expect("agy's folder");
+		let mut log = File::create(path).expect("a log");
 		let euro = "€".as_bytes();
 		log.write_all(b"one\r\n")
 			.and_then(|()| log.write_all(&euro[..1]))
 			.expect("a line");
-		let call = "c71809f1-ae58-4aa7-826b-b88f827ffe80".to_owned();
-		let mut first = next();
-		if first[0].1 == "one" {
-			first = next();
-		}
-		assert_eq!(first, [(call.clone(), "one\r\n".to_owned())]);
+		next("one\r\n");
 		log.write_all(&euro[1..])
 			.and_then(|()| log.write_all(b"2\r\n"))
 			.expect("the rest");
-		let mut rest = String::new();
-		while !rest.ends_with('\n') {
-			for (of, text) in next() {
-				assert_eq!(of, call);
-				rest.push_str(&text);
-			}
+		next("€2\r\n");
+	}
+
+	#[test]
+	fn a_command_keeps_its_first_and_last_bytes_without_watch_events() {
+		let home = tempfile::tempdir().expect("home");
+		history::tests::store(home.path());
+		let path = task(home.path());
+		fs::create_dir_all(path.parent().expect("tasks")).expect("agy's folder");
+		fs::write(&path, "first\n").expect("the log");
+		let (changed, _events) = flume::unbounded();
+		let mut tail = Tail::new(home.path(), history::tests::SESSION, changed).expect("a watch");
+		let (tx, reports) = flume::unbounded();
+		let expect_output = |expected| {
+			let Ok(Report::Output(call, text)) = reports.try_recv() else {
+				panic!("missing {expected:?}");
+			};
+			assert_eq!(call, CALL);
+			assert_eq!(text, expected);
+		};
+		tail.start(CALL.to_owned(), &tx);
+		expect_output("first\n");
+		File::options()
+			.append(true)
+			.open(&path)
+			.and_then(|mut file| file.write_all(b"last\n"))
+			.expect("final output");
+		tail.finish(CALL, true, &tx);
+		expect_output("last\n");
+		assert!(matches!(reports.try_recv(), Ok(Report::Flushed)));
+		File::options()
+			.append(true)
+			.open(&path)
+			.and_then(|mut file| file.write_all(b"no longer tracked\n"))
+			.expect("another write");
+		tail.changed(&[Event::File(path)], &tx);
+		assert!(reports.is_empty(), "a finished call no longer follows writes");
+	}
+
+	#[test]
+	fn a_task_log_is_read_when_agy_stores_its_step_later() {
+		let home = tempfile::tempdir().expect("home");
+		history::tests::store(home.path());
+		let db = home
+			.path()
+			.join(".gemini/antigravity-cli/conversations")
+			.join(format!("{}.db", history::tests::SESSION));
+		let aside = db.with_extension("tmp");
+		fs::rename(&db, &aside).expect("not stored yet");
+		let path = task(home.path());
+		fs::create_dir_all(path.parent().expect("tasks")).expect("agy's folder");
+		fs::write(path, "already printed").expect("the log");
+
+		let (changed, events) = flume::unbounded();
+		let mut tail = Tail::new(home.path(), history::tests::SESSION, changed).expect("a watch");
+		let (tx, reports) = flume::unbounded();
+		tail.start(CALL.to_owned(), &tx);
+		tail.start("another-call".to_owned(), &tx);
+		assert!(reports.is_empty());
+		fs::rename(&aside, &db).expect("step becomes visible");
+		let deadline = Instant::now() + Duration::from_secs(4);
+		while reports.is_empty() {
+			let batch = events
+				.recv_deadline(deadline)
+				.expect("the database appeared");
+			tail.changed(&batch, &tx);
 		}
-		assert_eq!(rest, "€2\r\n");
+		let Ok(Report::Output(call, text)) = reports.try_recv() else {
+			panic!("missing the running command's output");
+		};
+		assert_eq!((call.as_str(), text.as_str()), (CALL, "already printed"));
+		assert!(reports.is_empty());
 	}
 
 	#[test]

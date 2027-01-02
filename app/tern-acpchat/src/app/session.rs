@@ -879,6 +879,10 @@ impl App {
 			self.transcript.forget_observed();
 		}
 		if let Some(old) = self.session.id.take_if(|old| *old != id) {
+			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+			{
+				self.session.live = None;
+			}
 			self.prompts.claude = super::ClaudeCycle::default();
 			self.stop_asides();
 			self.close_session(old);

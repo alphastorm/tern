@@ -1,10 +1,7 @@
 //! The times and tokens of a reopened Antigravity chat.
 
 use super::*;
-use crate::{
-	agy::history::tests::{SESSION, store},
-	view::tools::testkit::{all, render, tool},
-};
+use crate::agy::history::tests::{SESSION, store};
 
 /// A chat that reopened [`SESSION`], replayed as agy 1.6.7 does.
 fn reopened(home: &Path) -> Chat {
@@ -70,7 +67,10 @@ fn a_reopened_antigravity_chat_keeps_its_times_and_tokens() {
 }
 
 #[test]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn a_completed_command_leaves_jobs_before_its_logged_result_arrives() {
+	use crate::view::tools::testkit::{all, render, tool};
+
 	let output = |chat: &Chat| {
 		let nodes = render(&chat.app.transcript);
 		all(tool(&nodes, CALL), "ansi")
@@ -126,10 +126,11 @@ fn a_completed_command_leaves_jobs_before_its_logged_result_arrives() {
 			assert_eq!(output(&chat).as_deref(), Some("fold 1 of 5"));
 		}
 		chat.app.poll(&mut chat.ui);
-		assert!(chat.app.session.live.is_none(), "no command runs any more");
 		let deadline = Instant::now() + Duration::from_secs(5);
-		while chat.app.session.past.is_some() {
-			woken.recv_deadline(deadline).expect("the logged result");
+		while chat.app.session.live.is_some() || chat.app.session.past.is_some() {
+			woken
+				.recv_deadline(deadline)
+				.expect("the worker has finished");
 			chat.app.poll(&mut chat.ui);
 		}
 		assert_eq!(output(&chat).as_deref(), Some("all done"));
