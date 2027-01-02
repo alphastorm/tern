@@ -3548,3 +3548,54 @@ fn replay_of_a_different_session_does_not_reopen_a_matching_tray_card() {
 	chat.act("dock.tray", "tray.peek", json!("Review"));
 	assert!(chat.tray_look_is_open());
 }
+
+#[test]
+fn the_agents_roster_uses_the_pane_width_when_opening_and_resizing() {
+	let mut chat = Chat::agy();
+	let t = &mut chat.app.transcript;
+	t.submit("go", 0, 1_000);
+	for status in ["in_progress", "completed"] {
+		let launch = json!({"sessionUpdate":"tool_call", "toolCallId":"worker",
+			"title":"Run invoke_subagent", "name":"invoke_subagent", "status":status,
+			"rawInput":{"Role":"Review", "Prompt":"Check the parser"}});
+		t.apply(serde_json::from_value(launch).unwrap(), 1_100, &mut |_, _| None);
+	}
+	let step = json!({"type":"PLANNER_RESPONSE", "step_index":1,
+		"created_at":"1970-01-01T00:00:01Z", "model":"fixture-model", "content":"Checked.",
+		"tool_calls":[{"name":"read_file", "args":{"Path":"parser.rs"}}]});
+	t.observe(
+		"s1",
+		agy::Update {
+			call:    "worker".into(),
+			session: "child".into(),
+			status:  ToolStatus::Done,
+			steps:   vec![serde_json::from_value(step).unwrap()],
+		},
+		2_100,
+	);
+
+	let resize = |chat: &mut Chat, cols| {
+		chat.event_from_tern(json!({"ev": "resize", "sf": SURFACE, "cols": cols}));
+		chat.app.poll(&mut chat.ui);
+	};
+	let roster = |chat: &Chat| chat.app.overlays.nodes().pop().expect("the /agents roster");
+	let narrow = |node: Node<Msg>| {
+		let props = node.props();
+		assert_eq!(props["items"][0]["detail"], "fixture-model · Check the parser");
+		assert!(!props.contains_key("columns"), "the task has the width of the row");
+		assert!(props["items"][0].get("facts").is_none());
+	};
+	resize(&mut chat, 50);
+	chat.submit("/agents", Delivery::Interrupt);
+	narrow(roster(&chat));
+
+	resize(&mut chat, 100);
+	let wide = roster(&chat);
+	assert_eq!(wide.props()["items"][0]["detail"], "Check the parser");
+	assert_eq!(
+		wide.props()["items"][0]["facts"],
+		json!({"model":"fixture-model", "tools":1, "time":"1s"})
+	);
+	resize(&mut chat, 50);
+	narrow(roster(&chat));
+}

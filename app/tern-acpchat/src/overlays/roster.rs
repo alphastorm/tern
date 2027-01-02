@@ -186,16 +186,18 @@ impl Overlay for Roster {
 			.prop("focus", "list")
 			.prop("items", items)
 			.prop("order", self.ids())
-			.prop(
-				"columns",
-				json!([{"format": "dim", "id": "model"}, {"format": "num", "id": "tools"},
-					{"format": "elapsed", "id": "time"}]),
-			)
 			.prop("empty", stencil_i18n::tr!("overlays_roster.no_subagents_yet").into_owned())
 			.prop("total", self.rows.len())
 			.prop("actions", self.actions())
 			.on_select(move |item| on(Action::Select(item.to_owned())))
 			.on_activate(move |item| on(Action::Activate(item.to_owned())));
+		if !self.narrow {
+			picker = picker.prop(
+				"columns",
+				json!([{"format": "dim", "id": "model"}, {"format": "num", "id": "tools"},
+					{"format": "elapsed", "id": "time"}]),
+			);
+		}
 		for act in ["open", "close", "stop"] {
 			picker = picker.on_action_with(act, move |a| on(Action::Act(a.act.clone())));
 		}
