@@ -902,16 +902,23 @@ mod tests {
 			meter.expect("the context").props()["total"].clone()
 		};
 		assert_eq!(total(&t), serde_json::json!([{"t": "1M"}]));
+		let compact = |t: &mut Transcript, id: &str, status: &str| {
+			let update = serde_json::json!({"sessionUpdate": "compaction_update",
+				"compactionId": id, "status": status});
+			apply(t, update, 2_000);
+		};
 		t.submit("/compact", 0, 1_000);
 		for (id, status) in [("one", "completed"), ("two", "failed"), ("three", "completed")] {
-			apply(
-				&mut t,
-				serde_json::json!({"sessionUpdate": "compaction_update", "compactionId": id,
-					"status": status}),
-				2_000,
-			);
+			compact(&mut t, id, status);
 		}
 		assert_eq!(total(&t), serde_json::json!([{"t": "1M"}, {"t": " ×2", "s": "dim"}]));
+		// A fresh session below the kept entries: nothing of it was compacted
+		// yet.
+		t.start_session(t.items().len());
+		assert_eq!(total(&t), serde_json::json!([{"t": "1M"}]));
+		t.submit("go on", 0, 3_000);
+		compact(&mut t, "four", "completed");
+		assert_eq!(total(&t), serde_json::json!([{"t": "1M"}, {"t": " ×1", "s": "dim"}]));
 	}
 
 	#[test]
