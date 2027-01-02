@@ -284,9 +284,7 @@
 		font: 500 14px/28px var(--sans);
 		text-align: center;
 		color: #fff;
-		background:
-			var(--sf-sign, none) center / 18px 18px no-repeat,
-			var(--accent-fill);
+		background: var(--accent-fill);
 		box-shadow: 0 0 0 4px var(--accent-border);
 		pointer-events: none;
 	}
@@ -338,13 +336,6 @@
 		color: var(--t3);
 		background: var(--fill-3);
 		box-shadow: none;
-	}
-	/* Google's one-color Antigravity symbol in place of a character. An image takes no color from
-	   the text, so a theme chooses between the two (themes.css). */
-	:scope.sf-main[data-app='agy'] > [data-role='omp.assistant'] > .sf-md::before {
-		--sf-sign: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 207 207' fill='white'><path d='M175.277 181.636C185.19 189.071 200.06 184.115 186.429 170.484C145.536 130.83 154.211 21.7824 103.404 21.7824C52.598 21.7824 61.2722 130.83 20.3793 170.484C5.50921 185.354 21.6185 189.071 31.532 181.636C69.9465 155.614 67.4681 109.764 103.404 109.764C139.34 109.764 136.862 155.614 175.277 181.636Z'/></svg>");
-		--sf-sign-dark: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 207 207' fill='%23121317'><path d='M175.277 181.636C185.19 189.071 200.06 184.115 186.429 170.484C145.536 130.83 154.211 21.7824 103.404 21.7824C52.598 21.7824 61.2722 130.83 20.3793 170.484C5.50921 185.354 21.6185 189.071 31.532 181.636C69.9465 155.614 67.4681 109.764 103.404 109.764C139.34 109.764 136.862 155.614 175.277 181.636Z'/></svg>");
-		content: '';
 	}
 	:scope.sf-main > [data-role='omp.assistant.rewound'] > .sf-md::after {
 		color: var(--t3);

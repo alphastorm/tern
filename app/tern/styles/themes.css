@@ -395,13 +395,17 @@
 			color: var(--grad-ink);
 			border: 1px solid transparent;
 			background:
-				var(--sf-sign, none) center / 18px 18px no-repeat,
 				var(--tn-grad-face) padding-box,
 				var(--grad) border-box;
 		}
-	}
-	:scope.tn-dark-marks .sf-chat-spine.sf-main > [data-role^='omp.assistant'] > .sf-md::before {
-		--sf-sign: var(--sf-sign-dark, none);
+		/* Antigravity's symbol is a picture, which takes no color: the theme draws it in that ink */
+		.sf-chat-spine.sf-main[data-app='agy'] > [data-role='omp.assistant'] > .sf-md::before {
+			content: '';
+			background:
+				var(--tn-mark-antigravity) center / 17px 17px no-repeat,
+				var(--tn-grad-face) padding-box,
+				var(--grad) border-box;
+		}
 	}
 	/* Studio primary controls deliberately use the selection's tint instead of
    the accent fill; keep their foreground paired with that surface. */
