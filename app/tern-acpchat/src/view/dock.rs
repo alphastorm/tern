@@ -15,13 +15,14 @@ use stencil_acp::{
 };
 use tern_sdk::{
 	Node,
-	ui::{self, Actions},
+	ui::{self, Actions, Decor, DecorRange, Span},
 	wire::Edit,
 };
 
 use crate::{
-	composer::{Attachment, Composer, media_kind},
+	composer::{Attachment, Composer, Paste, media_kind},
 	msg::Msg,
+	overlays::pasted,
 	transcript::{Cost, Limits, Observed, Transcript},
 	view::{self, compact},
 };
@@ -78,6 +79,8 @@ pub enum Action {
 	Unqueue,
 	/// Remove attachment `.0`.
 	Detach(u64),
+	/// Show the full text behind this numbered paste.
+	PreviewPaste(usize),
 	/// Open the subagent roster.
 	Agents,
 	/// Show the next pair of running commands.
@@ -472,21 +475,30 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 		);
 	}
 	let attachments = cx.composer.attachments();
-	col = col.child(
-		ui::row()
-			.gap("sm")
-			.hidden(attachments.is_empty())
-			.key("chips")
-			.role("omp.composer.chips")
-			.prop("composerPart", "attachments")
-			.wrap(true)
-			.children(
-				attachments
-					.iter()
-					.enumerate()
-					.map(|(i, (id, a))| attachment_chip(*id, i, a)),
-			),
-	);
+	let mut folded = cx.composer.folded().peekable();
+	let mut chips = ui::row()
+		.gap("sm")
+		.hidden(attachments.is_empty() && folded.peek().is_none())
+		.key("chips")
+		.role("omp.composer.chips")
+		.prop("composerPart", "attachments")
+		.wrap(true)
+		.children(
+			attachments
+				.iter()
+				.enumerate()
+				.map(|(i, (id, a))| attachment_chip(*id, i, a)),
+		);
+	let mut decor = Vec::new();
+	for (at, paste) in folded {
+		chips = chips.child(paste_chip(paste));
+		decor.push(DecorRange {
+			decor: Decor { from: at.start, to: at.end, s: "accent strong".into(), ..Decor::default() },
+			atom:  Some(true),
+			plain: Some(paste.text.to_string()),
+		});
+	}
+	col = col.child(chips);
 	let mut editor = ui::editor()
 		.key("input")
 		.text(cx.composer.text.as_str())
@@ -498,6 +510,9 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 		.on_edit(|e| msg(Action::Edit(e.clone())))
 		.on_undo(msg(Action::Undo))
 		.on_send(|text| msg(Action::Send(text.to_owned())));
+	if !decor.is_empty() {
+		editor = editor.decor_ranges(decor);
+	}
 	if !cx.ghost.is_empty() {
 		editor = editor.ghost(cx.ghost);
 	}
@@ -511,6 +526,42 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 			.child(editor),
 	);
 	col.child(bar(cx)).into()
+}
+
+/// A tiny preview of the first lines, labeled with the whole paste's size.
+fn paste_chip(paste: &Paste) -> Node<Msg> {
+	const PREVIEW_LINES: usize = 4;
+	let mut preview = String::new();
+	for (i, line) in paste.text.split('\n').take(PREVIEW_LINES).enumerate() {
+		if i != 0 {
+			preview.push('\n');
+		}
+		let end = line
+			.char_indices()
+			.nth(32)
+			.map_or(line.len(), |(end, _)| end);
+		preview.push_str(&line[..end]);
+	}
+	ui::card()
+		.key(format!("p{}", paste.number))
+		.role("omp.composer.chip")
+		.prop("kind", "paste")
+		.tone("accent")
+		.head(Span::new(paste.marker()).style("strong"))
+		.child(
+			ui::text(preview)
+				.key("start")
+				.wrap("none")
+				.lines(PREVIEW_LINES as u32),
+		)
+		.child(
+			ui::text(pasted::caption(paste.size))
+				.key("size")
+				.wrap("none"),
+		)
+		.actions(Actions::new().click("preview"))
+		.on_action("preview", msg(Action::PreviewPaste(paste.number)))
+		.into()
 }
 
 /// An ordinary image node opens Tern's image viewer on click. Removal is

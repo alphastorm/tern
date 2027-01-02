@@ -2505,6 +2505,16 @@ pub fn content(ui: &Document, m: &Mounted) -> Option<(String, usize)> {
 	editable(ui, m).map(|(text, cursor)| (text.to_owned(), cursor))
 }
 
+/// Paste projections and their UTF-16 ranges in the current editor text,
+/// including native edits still awaiting their echo. The flag marks a paste
+/// atom even if it has no card.
+pub fn paste_expansions(m: &Mounted, now: f64) -> impl Iterator<Item = (Range<usize>, &str, bool)> {
+	m.get::<Ed>()
+		.into_iter()
+		.flat_map(move |ed| ed.edit_decor(now))
+		.filter_map(|d| Some((d.from..d.to, d.decor.plain.as_deref()?, d.decor.paste)))
+}
+
 /// Editor `m`'s text, caret (UTF-16), and remapped `decor` as native editing
 /// works on them ([`Ed::state`], [`Ed::edit_decor`]).
 ///

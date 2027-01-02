@@ -63,6 +63,13 @@ speaks ACP over stdio, and Settings › Agents › MCP servers gives agents in
 Tern's chat more tools. Pi is an exception: `pi-acp` does not connect MCP
 servers to Pi, so Settings › Agents › MCP servers adds no tools to a Pi chat.
 
+Pasting more than 10 lines or 1,000 characters folds the text into a marker
+in the draft. The preview card above it shows the first lines and the full
+paste's line count (or character count for a single line). Click or tap the
+card to see the whole paste, or choose the pen to edit it in the draft.
+Copying the marker copies the full text. The agent and prompt history get
+the full text whether or not you open the card.
+
 To report a problem with Tern, or suggest something, from the chat where it
 came up, turn on Settings › Agents › MCP servers › Let agents draft feedback
 to Tern (the question a first `claude` or `codex` asks offers it too) and ask

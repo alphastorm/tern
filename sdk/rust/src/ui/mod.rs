@@ -1454,6 +1454,9 @@ impl<M> Editor<M> {
 		anchor(usize) = "anchor";
 		/// Styled ranges.
 		decor(Vec<Decor>) = "decor";
+		/// Styled ranges with optional atomic editing and clipboard text,
+		/// replacing any previous `decor`.
+		decor_ranges(Vec<DecorRange>) = "decor";
 		/// An inline completion after the caret.
 		ghost(String) = "ghost";
 		/// Dim text while empty.
@@ -1511,6 +1514,9 @@ impl<M> Input<M> {
 		anchor(usize) = "anchor";
 		/// Styled ranges.
 		decor(Vec<Decor>) = "decor";
+		/// Styled ranges with optional atomic editing and clipboard text,
+		/// replacing any previous `decor`.
+		decor_ranges(Vec<DecorRange>) = "decor";
 		/// An inline completion after the caret.
 		ghost(String) = "ghost";
 		/// Dim text while empty.
@@ -3142,6 +3148,33 @@ mod tests {
 					.virt(vec![])
 			)["p"],
 			json!({"gutter": [], "virt": []})
+		);
+	}
+
+	#[test]
+	fn editor_can_add_atomic_ranges_without_changing_existing_decor_literals() {
+		let decor = Decor {
+			from:         1,
+			to:           5,
+			s:            "accent strong".into(),
+			fx:           None,
+			blob:         None,
+			leading_icon: None,
+		};
+		assert_eq!(
+			wire(editor::<()>().decor(vec![decor.clone()]))["p"]["decor"],
+			json!([{"from": 1, "to": 5, "s": "accent strong"}]),
+		);
+		assert_eq!(
+			wire(editor::<()>().decor_ranges(vec![DecorRange {
+				decor,
+				atom: Some(true),
+				plain: Some("line one\nline two".into()),
+			}]))["p"]["decor"],
+			json!([{
+				"from": 1, "to": 5, "s": "accent strong",
+				"atom": true, "plain": "line one\nline two",
+			}]),
 		);
 	}
 

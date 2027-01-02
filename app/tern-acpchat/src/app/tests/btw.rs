@@ -119,6 +119,29 @@ fn a_side_question_is_answered_in_its_note_while_the_turn_goes_on() {
 }
 
 #[test]
+fn a_paste_in_a_side_question_goes_whole_to_the_fork() {
+	let mut chat = Chat::with(init());
+	let text = "question details\n".repeat(10) + "last line";
+	chat.app.draft.composer.set("/btw Explain:\n", None);
+	chat.app.input(
+		&mut chat.ui,
+		tern_sdk::Input::Key(tern_sdk::Key {
+			text: Some(text.clone()),
+			..tern_sdk::Key::named("paste")
+		}),
+	);
+	assert_eq!(chat.app.draft.composer.text, "/btw Explain:\n\u{f15c} #1");
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("enter")));
+	chat.aside_reply(Step::Fork, Ok(json!({"sessionId": "fork"})));
+	let sent = chat.wire(2);
+	assert_eq!(sent[1]["params"]["sessionId"], "fork");
+	let prompt = sent[1]["params"]["prompt"].as_array().expect("blocks");
+	assert_eq!(prompt.last().expect("the question")["text"], format!("Explain:\n{text}"));
+}
+
+#[test]
 fn a_side_question_the_agent_cant_take_says_so_and_stays_out_of_the_chat() {
 	// An Antigravity from before it forked sessions.
 	let mut chat = Chat::agy();

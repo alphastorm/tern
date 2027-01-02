@@ -6513,7 +6513,8 @@ fn a_draft_reads_its_attachments_from_the_chips_row() {
 	                  peaks: Vec<u8>,
 	                  preview: Option<&str>,
 	                  caption: Option<&str>,
-	                  expansion: Option<&str>| Attachment {
+	                  expansion: Option<&str>,
+	                  expansion_range| Attachment {
 		label: label.into(),
 		kind,
 		blob: blob.map(Into::into),
@@ -6521,6 +6522,7 @@ fn a_draft_reads_its_attachments_from_the_chips_row() {
 		preview: preview.map(Into::into),
 		caption: caption.map(Into::into),
 		expansion: expansion.map(Into::into),
+		expansion_range,
 	};
 	assert_eq!(
 		draft.attachments,
@@ -6532,6 +6534,7 @@ fn a_draft_reads_its_attachments_from_the_chips_row() {
 				Vec::new(),
 				None,
 				Some("800x600"),
+				None,
 				None
 			),
 			attachment(
@@ -6542,8 +6545,18 @@ fn a_draft_reads_its_attachments_from_the_chips_row() {
 				Some("one\ntwo\nthree\nfour"),
 				Some("+5 lines"),
 				Some("one\ntwo\nthree\nfour\nfive"),
+				None,
 			),
-			attachment("vid #1", AttachmentKind::Image, Some("b3"), Vec::new(), None, None, None),
+			attachment(
+				"vid #1",
+				AttachmentKind::Image,
+				Some("b3"),
+				Vec::new(),
+				None,
+				None,
+				None,
+				None
+			),
 			attachment(
 				"txt #2",
 				AttachmentKind::Text,
@@ -6552,6 +6565,7 @@ fn a_draft_reads_its_attachments_from_the_chips_row() {
 				Some("hello"),
 				Some("5 chars"),
 				Some("hello\nworld"),
+				Some(21..27),
 			),
 			attachment(
 				"🎵 #1",
@@ -6560,6 +6574,7 @@ fn a_draft_reads_its_attachments_from_the_chips_row() {
 				vec![0, 128, 255],
 				None,
 				Some("0:12 · MP3"),
+				None,
 				None,
 			),
 		],

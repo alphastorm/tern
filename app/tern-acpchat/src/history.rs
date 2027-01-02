@@ -63,27 +63,40 @@ pub enum Dir {
 	Down,
 }
 
-/// A browsing session, including the draft replaced by history.
-#[derive(Debug, Default)]
-pub struct Browse {
-	at:    Option<usize>,
-	draft: String,
+/// A prompt from history or the unsent draft it temporarily replaced.
+pub enum Recall<'a, T> {
+	/// A previously sent prompt.
+	Prompt(&'a str),
+	/// The unsent draft.
+	Draft(T),
 }
 
-impl Browse {
+/// A browsing session, including the draft replaced by history.
+#[derive(Debug)]
+pub struct Browse<T> {
+	at:    Option<usize>,
+	draft: Option<T>,
+}
+
+impl<T> Browse<T> {
 	/// Creates an inactive browsing session.
 	pub(crate) const fn new() -> Self {
-		Self { at: None, draft: String::new() }
+		Self { at: None, draft: None }
 	}
 
 	/// Ends browsing after submission.
 	pub(crate) fn reset(&mut self) {
 		self.at = None;
-		self.draft.clear();
+		self.draft = None;
 	}
 
-	/// Steps toward older or newer prompts, returning a replacement draft.
-	pub(crate) fn step(&mut self, history: &History, text: &str, dir: Dir) -> Option<String> {
+	/// Steps toward older or newer prompts, saving the draft on the first step.
+	pub(crate) fn step<'a>(
+		&mut self,
+		history: &'a History,
+		dir: Dir,
+		stash: impl FnOnce() -> T,
+	) -> Option<Recall<'a, T>> {
 		let count = history.items.len();
 		if count == 0 {
 			return None;
@@ -91,7 +104,7 @@ impl Browse {
 		let from = match self.at {
 			Some(at) => at,
 			None if dir == Dir::Up => {
-				text.clone_into(&mut self.draft);
+				self.draft = Some(stash());
 				count
 			},
 			None => return None,
@@ -105,10 +118,10 @@ impl Browse {
 		}
 		if to == count {
 			self.at = None;
-			Some(std::mem::take(&mut self.draft))
+			self.draft.take().map(Recall::Draft)
 		} else {
 			self.at = Some(to);
-			Some(history.items[to].clone())
+			Some(Recall::Prompt(&history.items[to]))
 		}
 	}
 }

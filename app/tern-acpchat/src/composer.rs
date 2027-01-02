@@ -4,8 +4,11 @@
 //! code units, as TSP's `cursor` and `edit` events count them.
 
 use std::{
+	borrow::Cow,
 	collections::VecDeque,
+	ops::Range,
 	path::{Path, PathBuf},
+	sync::Arc,
 	time::{Duration, Instant},
 };
 
@@ -15,7 +18,7 @@ use stencil_textbuf::segment::{
 };
 use tern_sdk::{Key, wire::Edit};
 
-use crate::history::{Browse, Dir, History};
+use crate::history::{Browse, Dir, History, Recall};
 
 /// Typing within this window joins one undo step.
 const UNDO_MERGE: Duration = Duration::from_millis(800);
@@ -84,6 +87,47 @@ impl Attachment {
 	}
 }
 
+/// A long paste and the exact byte range of its marker in the draft.
+#[derive(Clone, Debug)]
+pub struct Paste {
+	/// The number in the marker and card.
+	pub number: usize,
+	/// The full clipboard text.
+	pub text:   Arc<str>,
+	/// The unit and size shown on the card.
+	pub size:   PasteSize,
+	range:      Range<usize>,
+}
+
+/// The useful size of a paste: lines, or characters for one long line.
+#[derive(Clone, Copy, Debug)]
+pub enum PasteSize {
+	/// The paste spans these lines.
+	Lines(usize),
+	/// The paste is one line of these characters.
+	Characters(usize),
+}
+
+impl Paste {
+	/// The marker shared by the editor and its preview card.
+	pub fn marker(&self) -> String {
+		format!("\u{f15c} #{}", self.number)
+	}
+}
+
+impl PasteSize {
+	fn folded(text: &str) -> Option<Self> {
+		let lines = text.lines().count();
+		match lines {
+			0 | 1 => {
+				let chars = text.chars().count();
+				(chars > 1_000).then_some(Self::Characters(chars))
+			},
+			_ => (lines > 10 || text.chars().nth(1_000).is_some()).then_some(Self::Lines(lines)),
+		}
+	}
+}
+
 /// What a key asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyResult {
@@ -95,11 +139,12 @@ pub enum KeyResult {
 	Submit,
 }
 
-/// The text and caret an undo step restores.
-#[derive(Clone, Debug)]
+/// The draft an undo step or history browsing restores.
+#[derive(Debug)]
 struct Snapshot {
 	text:   String,
 	cursor: usize,
+	pastes: Vec<Paste>,
 }
 
 /// The prompt editor: text, caret, undo/redo, prompt history, kill ring and
@@ -121,9 +166,14 @@ pub struct Composer {
 	/// The kill ring's one entry (`ctrl+y` yanks it).
 	kill:        String,
 	/// The history entry shown while browsing it.
-	browse:      Browse,
+	browse:      Browse<Snapshot>,
 	history:     History,
 	attachments: Vec<(u64, Attachment)>,
+	/// Live markers, in draft order. A lookalike typed by the user isn't a
+	/// marker.
+	pastes:      Vec<Paste>,
+	/// Never reuse a number while undo can restore its marker.
+	paste_no:    usize,
 }
 
 impl Composer {
@@ -141,6 +191,8 @@ impl Composer {
 			browse: Browse::new(),
 			history,
 			attachments: Vec::new(),
+			pastes: Vec::new(),
+			paste_no: 0,
 		}
 	}
 
@@ -148,14 +200,94 @@ impl Composer {
 	pub fn set(&mut self, text: impl Into<String>, cursor: Option<usize>) {
 		self.record(false);
 		self.text = text.into();
+		self.pastes.clear();
 		let end = len16(&self.text);
 		self.place(byte_of(&self.text, cursor.unwrap_or(end)));
 		self.changed();
 	}
 
+	/// Restores an earlier prompt ahead of the current draft, keeping its chips.
+	pub fn prepend(&mut self, mut text: String) {
+		if self.text.is_empty() {
+			self.set(text, None);
+		} else {
+			text.push('\n');
+			self.splice(0, 0, &text);
+			self.place(self.text.len());
+		}
+	}
+
+	/// Whether the draft, including the text behind any markers, is blank.
+	pub fn is_blank(&self) -> bool {
+		let mut end = 0;
+		for paste in &self.pastes {
+			if !self.text[end..paste.range.start].trim().is_empty() || !paste.text.trim().is_empty() {
+				return false;
+			}
+			end = paste.range.end;
+		}
+		self.text[end..].trim().is_empty()
+	}
+
+	/// The live markers and their UTF-16 ranges for the native editor.
+	pub fn folded(&self) -> impl Iterator<Item = (Range<usize>, &Paste)> {
+		self.pastes.iter().scan((0, 0), |(byte, units), paste| {
+			let from = *units + len16(&self.text[*byte..paste.range.start]);
+			*units = from + len16(&self.text[paste.range.clone()]);
+			*byte = paste.range.end;
+			Some((from..*units, paste))
+		})
+	}
+
+	/// The paste behind a card still present in the draft.
+	pub fn folded_paste(&self, number: usize) -> Option<&Paste> {
+		self.pastes.iter().find(|paste| paste.number == number)
+	}
+
+	/// Puts a folded paste's full text into the draft as one undo step.
+	pub fn unfold(&mut self, number: usize) {
+		if let Some(paste) = self.folded_paste(number).cloned() {
+			let end = paste.range.start + paste.text.len();
+			self.rewrite(paste.range, &paste.text, false);
+			self.place(end);
+			self.changed();
+		}
+	}
+
+	/// Pastes text over UTF-16 `[from, to)`, folding it when it is long.
+	pub fn paste(&mut self, from: usize, to: usize, text: &str) {
+		let text = normalized_paste(text);
+		let Some(size) = PasteSize::folded(&text) else {
+			self.splice(from, to, &text);
+			return;
+		};
+		let from = byte_of(&self.text, from);
+		let to = byte_of(&self.text, to).max(from);
+		let range = self.atomic_range(from..to);
+		self.paste_no += 1;
+		let mut paste = Paste { number: self.paste_no, text: Arc::from(text.as_ref()), size, range };
+		let marker = paste.marker();
+		let start = paste.range.start;
+		self.rewrite(paste.range, &marker, false);
+		let end = start + marker.len();
+		paste.range = start..end;
+		let index = self.pastes.partition_point(|p| p.range.start < start);
+		self.pastes.insert(index, paste);
+		self.place(end);
+		self.changed();
+	}
+
 	/// Clears the draft after a submit, remembering it in the prompt history.
 	pub fn take(&mut self) -> String {
-		let text = std::mem::take(&mut self.text);
+		let text = if self.pastes.is_empty() {
+			std::mem::take(&mut self.text)
+		} else {
+			let text = self.unfolded(0..self.text.len()).into_owned();
+			self.text.clear();
+			self.pastes.clear();
+			text
+		};
+		self.paste_no = 0;
 		self.history.push(&text);
 		self.undo.clear();
 		self.redo.clear();
@@ -169,27 +301,41 @@ impl Composer {
 
 	/// Types `s` at the caret; consecutive typing merges into one undo step.
 	pub fn insert(&mut self, s: &str) {
-		self.record(true);
 		let at = self.at();
-		self.text.insert_str(at, s);
+		self.rewrite(at..at, s, true);
 		self.place(at + s.len());
 		self.changed();
 	}
 
 	/// Replaces UTF-16 `[from, to)` with `s` as its own undo step, the caret
-	/// after it: completions and pastes.
+	/// after it: completions and short pastes.
 	pub fn splice(&mut self, from: usize, to: usize, s: &str) {
 		self.replace(from, to, s, from + len16(s), false);
 	}
 
-	/// A TSP `edit` event from Tern's native editing; ignored when the text
-	/// changed since Tern saw it (`len` differs).
-	pub fn edit(&mut self, edit: &Edit) {
+	/// A native edit; dropped media paths become chips. Draft rewrites and
+	/// wake replays arrive here as text, not as new pastes.
+	pub fn edit_draft(&mut self, edit: &Edit) {
 		if edit.len != len16(&self.text) {
 			return;
 		}
+		if edit.text.len() > 1 && self.attach_paths_at(&edit.text, edit.from, edit.to) {
+			return;
+		}
+		self.apply_edit(edit);
+	}
+
+	/// A native edit in an overlay's text field; no attachments or paste chips.
+	pub fn edit(&mut self, edit: &Edit) {
+		if edit.len == len16(&self.text) {
+			self.apply_edit(edit);
+		}
+	}
+
+	fn apply_edit(&mut self, edit: &Edit) {
 		if edit.from == edit.to && edit.text.is_empty() {
-			self.place(byte_of(&self.text, edit.cursor));
+			let at = byte_of(&self.text, edit.cursor);
+			self.place(self.atom_edge(at, at > self.at()));
 			self.changed();
 			return;
 		}
@@ -206,14 +352,8 @@ impl Composer {
 		let Some(prev) = self.undo.pop_back() else {
 			return;
 		};
-		let now = Snapshot {
-			text:   std::mem::replace(&mut self.text, prev.text),
-			cursor: self.byte_cursor,
-		};
+		let now = self.restore(prev);
 		self.redo.push(now);
-		self.place(prev.cursor);
-		self.last_edit = None;
-		self.changed();
 	}
 
 	/// Reapplies the last undone step.
@@ -221,14 +361,8 @@ impl Composer {
 		let Some(next) = self.redo.pop() else {
 			return;
 		};
-		let now = Snapshot {
-			text:   std::mem::replace(&mut self.text, next.text),
-			cursor: self.byte_cursor,
-		};
+		let now = self.restore(next);
 		self.undo.push_back(now);
-		self.place(next.cursor);
-		self.last_edit = None;
-		self.changed();
 	}
 
 	/// Handles one editing key: readline motions and kills, history on ↑/↓
@@ -240,12 +374,7 @@ impl Composer {
 		let text = self.text.as_str();
 		if name == "paste" {
 			// One undo step of its own, never merged with the typing around it.
-			let s = key
-				.text
-				.as_deref()
-				.unwrap_or_default()
-				.replace("\r\n", "\n")
-				.replace('\r', "\n");
+			let s = normalized_paste(key.text.as_deref().unwrap_or_default());
 			self.splice(self.cursor, self.cursor, &s);
 			return KeyResult::Handled;
 		}
@@ -369,17 +498,6 @@ impl Composer {
 		self.history.items()
 	}
 
-	/// Applies a native edit, turning dropped media paths into removable chips.
-	pub fn edit_draft(&mut self, edit: &Edit) {
-		if edit.text.len() > 1
-			&& edit.len == len16(&self.text)
-			&& self.attach_paths_at(&edit.text, edit.from, edit.to)
-		{
-			return;
-		}
-		self.edit(edit);
-	}
-
 	/// Attaches pasted media and inserts other paths at the caret.
 	pub fn attach_paths(&mut self, text: &str) -> bool {
 		self.attach_paths_at(text, self.cursor, self.cursor)
@@ -444,12 +562,71 @@ impl Composer {
 
 	/// Replaces UTF-16 `[from, to)` with `s`, the caret at UTF-16 `cursor`.
 	fn replace(&mut self, from: usize, to: usize, s: &str, cursor: usize, merge: bool) {
-		self.record(merge);
 		let from = byte_of(&self.text, from);
 		let to = byte_of(&self.text, to).max(from);
-		self.text.replace_range(from..to, s);
-		self.place(byte_of(&self.text, cursor));
+		let range = self.atomic_range(from..to);
+		let after = (range.start != from).then(|| range.start + s.len());
+		self.rewrite(range, s, merge);
+		self.place(after.unwrap_or_else(|| byte_of(&self.text, cursor)));
 		self.changed();
+	}
+
+	/// Moves a caret out of a marker, towards the edge in its direction.
+	fn atom_edge(&self, at: usize, right: bool) -> usize {
+		self
+			.pastes
+			.iter()
+			.find(|p| p.range.start < at && at < p.range.end)
+			.map_or(at, |p| if right { p.range.end } else { p.range.start })
+	}
+
+	/// An edit cannot replace part of a marker.
+	fn atomic_range(&self, range: Range<usize>) -> Range<usize> {
+		let end = self.atom_edge(range.end, true);
+		if range.is_empty() {
+			end..end
+		} else {
+			self.atom_edge(range.start, false)..end
+		}
+	}
+
+	/// Splices a byte range already snapped to marker edges, discarding any
+	/// markers it replaces and moving the markers after it.
+	fn rewrite(&mut self, range: Range<usize>, text: &str, merge: bool) {
+		self.record(merge);
+		let end = range.start + text.len();
+		self.pastes.retain_mut(|paste| {
+			if paste.range.end <= range.start {
+				true
+			} else if paste.range.start >= range.end {
+				let start = end + (paste.range.start - range.end);
+				paste.range = start..start + paste.range.len();
+				true
+			} else {
+				false
+			}
+		});
+		self.text.replace_range(range, text);
+	}
+
+	/// The text of a whole range, expanding only markers actually in it.
+	fn unfolded(&self, range: Range<usize>) -> Cow<'_, str> {
+		let pastes = self
+			.pastes
+			.iter()
+			.filter(|p| range.start <= p.range.start && p.range.end <= range.end);
+		let mut end = range.start;
+		let mut out = String::new();
+		for paste in pastes {
+			out.push_str(&self.text[end..paste.range.start]);
+			out.push_str(&paste.text);
+			end = paste.range.end;
+		}
+		if end == range.start {
+			return Cow::Borrowed(&self.text[range]);
+		}
+		out.push_str(&self.text[end..range.end]);
+		Cow::Owned(out)
 	}
 
 	/// Moves the caret to line `dir`, or past the first/last line into the
@@ -489,10 +666,20 @@ impl Composer {
 	/// Steps through the prompt history; stepping past the newest entry
 	/// restores the unsent draft. Returns whether history stepped.
 	fn browse_history(&mut self, dir: Dir) -> bool {
-		let Some(text) = self.browse.step(&self.history, &self.text, dir) else {
+		let Some(recall) = self.browse.step(&self.history, dir, || Snapshot {
+			text:   std::mem::take(&mut self.text),
+			cursor: self.byte_cursor,
+			pastes: std::mem::take(&mut self.pastes),
+		}) else {
 			return false;
 		};
-		self.text = text;
+		match recall {
+			Recall::Prompt(text) => text.clone_into(&mut self.text),
+			Recall::Draft(draft) => {
+				self.text = draft.text;
+				self.pastes = draft.pastes;
+			},
+		}
 		self.place(self.text.len());
 		self.changed();
 		true
@@ -500,6 +687,7 @@ impl Composer {
 
 	/// Moves the caret to byte offset `to`, ending the typing burst.
 	fn move_to(&mut self, to: usize) {
+		let to = self.atom_edge(to, to > self.at());
 		if to != self.at() {
 			self.place(to.min(self.text.len()));
 			self.last_edit = None;
@@ -512,8 +700,9 @@ impl Composer {
 		if from == to {
 			return;
 		}
-		self.record(true);
-		self.text.replace_range(from..to, "");
+		let range = self.atomic_range(from..to);
+		let from = range.start;
+		self.rewrite(range, "", true);
 		self.place(from);
 		self.changed();
 	}
@@ -523,9 +712,10 @@ impl Composer {
 		if from >= to {
 			return;
 		}
-		self.kill = self.text[from..to].to_owned();
-		self.record(false);
-		self.text.replace_range(from..to, "");
+		let range = self.atomic_range(from..to);
+		let from = range.start;
+		self.kill = self.unfolded(range.clone()).into_owned();
+		self.rewrite(range, "", false);
 		self.place(from);
 		self.changed();
 	}
@@ -538,9 +728,11 @@ impl Composer {
 			.last_edit
 			.is_some_and(|last| now.duration_since(last) <= UNDO_MERGE);
 		if !merge || !burst || self.undo.is_empty() {
-			self
-				.undo
-				.push_back(Snapshot { text: self.text.clone(), cursor: self.byte_cursor });
+			self.undo.push_back(Snapshot {
+				text:   self.text.clone(),
+				cursor: self.byte_cursor,
+				pastes: self.pastes.clone(),
+			});
 			if self.undo.len() > UNDO_LIMIT {
 				self.undo.pop_front();
 			}
@@ -550,9 +742,32 @@ impl Composer {
 		self.browse.reset();
 	}
 
+	/// Restores one snapshot and returns the draft it replaced.
+	fn restore(&mut self, draft: Snapshot) -> Snapshot {
+		let previous = Snapshot {
+			text:   std::mem::replace(&mut self.text, draft.text),
+			cursor: self.byte_cursor,
+			pastes: std::mem::replace(&mut self.pastes, draft.pastes),
+		};
+		self.place(draft.cursor);
+		self.last_edit = None;
+		self.browse.reset();
+		self.changed();
+		previous
+	}
+
 	/// Marks a change for the next render.
 	const fn changed(&mut self) {
 		self.rev += 1;
+	}
+}
+
+/// Normalizes CRLF and CR in terminal pastes to the editor's line ending.
+fn normalized_paste(text: &str) -> Cow<'_, str> {
+	if text.contains('\r') {
+		Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+	} else {
+		Cow::Borrowed(text)
 	}
 }
 
@@ -752,5 +967,78 @@ mod tests {
 		c.key(&key("down"));
 		assert_eq!(c.text, "old edited");
 		assert_eq!(c.cursor, len16("old edited"));
+	}
+
+	#[test]
+	fn paste_thresholds_fold_whole_text_and_history_recalls_it() {
+		let ten = "line\n".repeat(10);
+		let thousand = "🦀".repeat(1_000);
+		let lines = ten.clone() + "last";
+		let chars = thousand.clone() + "!";
+		let mut c = Composer::new(History::default());
+
+		c.paste(0, 0, &ten);
+		c.paste(c.cursor, c.cursor, &thousand);
+		assert_eq!(c.text, format!("{ten}{thousand}"));
+		assert_eq!(c.folded().count(), 0);
+
+		c.set("🦀 ", None);
+		c.paste(c.cursor, c.cursor, &lines);
+		c.insert(" then ");
+		c.paste(c.cursor, c.cursor, &chars);
+		assert_eq!(c.text, "🦀 \u{f15c} #1 then \u{f15c} #2");
+		assert_eq!(c.folded().map(|(at, _)| at).collect::<Vec<_>>(), [3..7, 13..17]);
+		let expected = format!("🦀 {lines} then {chars}");
+		assert_eq!(c.take(), expected);
+		c.key(&key("up"));
+		assert_eq!(c.text, expected);
+		assert_eq!(c.folded().count(), 0);
+	}
+
+	#[test]
+	fn paste_moves_and_deletes_as_a_unit_and_undo_restores_it() {
+		let long = "line\n".repeat(10) + "last";
+		let mut c = Composer::new(history(&["old prompt"]));
+		c.paste(0, 0, &long);
+		let marker = "\u{f15c} #1";
+		assert_eq!(c.text, marker);
+
+		c.key(&key("left"));
+		assert_eq!(c.cursor, 0);
+		c.key(&key("right"));
+		assert_eq!(c.cursor, len16(marker));
+		c.key(&key("backspace"));
+		assert_eq!(c.text, "");
+		c.undo();
+		assert_eq!(c.text, marker);
+		c.redo();
+		assert_eq!(c.text, "");
+		c.undo();
+
+		c.key(&key("up"));
+		assert_eq!(c.text, "old prompt");
+		c.key(&key("down"));
+		assert_eq!(c.text, marker);
+		assert_eq!(c.take(), long);
+	}
+
+	#[test]
+	fn unfolding_a_paste_never_matches_a_prefix_or_a_typed_lookalike() {
+		let mut c = Composer::new(History::default());
+		let first = "first\n".repeat(10) + "first tail";
+		let last = "last\n".repeat(10) + "last tail";
+		c.paste(0, 0, &first);
+		for _ in 2..=10 {
+			c.paste(c.cursor, c.cursor, &first);
+			c.key(&key("backspace"));
+		}
+		c.paste(c.cursor, c.cursor, &last);
+		c.insert(" \u{f15c} #1 \u{f15c} #99");
+		assert_eq!(c.text, "\u{f15c} #1\u{f15c} #11 \u{f15c} #1 \u{f15c} #99");
+		c.unfold(1);
+		assert_eq!(c.text, format!("{first}\u{f15c} #11 \u{f15c} #1 \u{f15c} #99"));
+		c.undo();
+		assert_eq!(c.text, "\u{f15c} #1\u{f15c} #11 \u{f15c} #1 \u{f15c} #99");
+		assert_eq!(c.take(), format!("{first}{last} \u{f15c} #1 \u{f15c} #99"));
 	}
 }

@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### omp & agent chats
+
+- **Fold long pastes in ACP chats**: click a paste to read or edit it; the agent always gets the full text
+
 ### Fixed
 
 #### Windows

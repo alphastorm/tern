@@ -946,13 +946,7 @@ impl App {
 					// The model asked for isn't the chat's: the prompt waits in
 					// the composer, ahead of what was typed meanwhile, instead
 					// of running on another one.
-					let typed = &self.draft.composer.text;
-					let text = if typed.is_empty() {
-						text
-					} else {
-						format!("{text}\n{typed}")
-					};
-					self.draft.composer.set(text, None);
+					self.draft.composer.prepend(text);
 				}
 			}
 		}

@@ -23,6 +23,7 @@ mod overlays {
 	pub mod completion;
 	pub mod help;
 	pub mod link;
+	pub mod pasted;
 	pub mod permission;
 	pub mod picker;
 	pub mod plan;

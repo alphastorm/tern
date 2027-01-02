@@ -536,6 +536,21 @@ pub struct Decor {
 	pub leading_icon: Option<String>,
 }
 
+/// A styled range with optional atomic editing and clipboard text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DecorRange {
+	/// Its UTF-16 bounds and display style.
+	#[serde(flatten)]
+	pub decor: Decor,
+	/// Treats the range as one character for caret movement, selection and
+	/// edits.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub atom:  Option<bool>,
+	/// Plain text copied in place of the range's displayed text.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub plain: Option<String>,
+}
+
 /// A shimmer's sweep colors, as span tokens.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ShimmerPalette {

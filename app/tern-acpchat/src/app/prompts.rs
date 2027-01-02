@@ -281,11 +281,12 @@ impl App {
 	/// queue.
 	pub(super) fn submit_draft(&mut self, ui: &mut Ui, delivery: Delivery) {
 		if !self.draft.composer.text.is_empty()
-			&& self.draft.composer.text.trim().is_empty()
+			&& self.draft.composer.is_blank()
 			&& self.draft.composer.attachments().is_empty()
 		{
 			return;
 		}
+		self.overlays.close(crate::overlays::pasted::KEY);
 		let text = self.draft.composer.take();
 		self.submit(ui, &text, delivery);
 	}
@@ -611,12 +612,7 @@ impl App {
 		if let Some(steer) = &mut self.prompts.steering {
 			steer.before = steer.before.min(self.prompts.queue.len());
 		}
-		let text = if self.draft.composer.text.is_empty() {
-			last.text
-		} else {
-			format!("{}\n{}", last.text, self.draft.composer.text)
-		};
-		self.draft.composer.set(text, None);
+		self.draft.composer.prepend(last.text);
 		let mut attachments = last.attachments;
 		attachments.extend(self.draft.composer.take_attachments());
 		for attachment in attachments {

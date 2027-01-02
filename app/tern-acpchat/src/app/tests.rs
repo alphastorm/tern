@@ -12,6 +12,7 @@ use stencil_acp::{
 	catalog::{Launch as Via, Source},
 	ext::{QuotaStatus, SteerOutcome, cursor},
 };
+use stencil_encoding::base64::{Engine as _, STANDARD};
 use tern_sdk::ui::Node;
 
 use super::{
@@ -295,6 +296,128 @@ fn a_native_send_with_other_text_leaves_the_stored_draft() {
 	assert_eq!(chat.app.draft.composer.text, "stored draft");
 	let sent = chat.wire(2);
 	assert_eq!(sent[1]["params"]["prompt"][0]["text"], "send this instead");
+}
+
+#[test]
+fn a_paste_card_previews_full_text_and_its_pen_puts_it_in_the_draft() {
+	const CARD: &str = "dock.composer.editor.chips.p1";
+	let mut chat = Chat::agy();
+	let text = "first line\n".repeat(43) + "last line";
+	chat.app.input(
+		&mut chat.ui,
+		tern_sdk::Input::Key(tern_sdk::Key {
+			text: Some(text.clone()),
+			..tern_sdk::Key::named("paste")
+		}),
+	);
+	let dock = chat.dock();
+	let mut children = dock.as_slice();
+	let mut caption = None;
+	for key in ["composer", "editor", "chips", "p1", "size"] {
+		let node = children
+			.iter()
+			.find(|node| node.props().get("key").and_then(Value::as_str) == Some(key))
+			.expect("the paste card and its caption");
+		children = node.child_nodes();
+		caption = node.props().get("text").and_then(Value::as_str);
+	}
+	let lines = stencil_i18n::tr!("counts.lines", count = 44);
+	assert_eq!(caption, Some(format!("+{lines}").as_str()));
+
+	chat.act(CARD, "preview", Value::Null);
+	let preview = chat.app.overlays.nodes()[0].to_json();
+	let body = preview["c"]
+		.as_array()
+		.and_then(|children| children.iter().find(|child| child["k"] == "code"))
+		.expect("the text preview");
+	assert_eq!(body["p"]["text"], text);
+
+	chat.act("layer.pasted.end", "click", Value::Null);
+	assert_eq!(chat.app.draft.composer.text, text);
+	assert!(chat.app.overlays.nodes().is_empty());
+	chat.app.draft.composer.undo();
+	chat.act(CARD, "preview", Value::Null);
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("x")));
+	assert_eq!(chat.app.draft.composer.text, "\u{f15c} #1x");
+	assert!(chat.app.overlays.nodes().is_empty());
+}
+
+#[test]
+fn a_paste_over_a_native_selection_sends_the_full_text_to_the_agent() {
+	const INPUT: &str = "dock.composer.editor.line.input";
+	let mut chat = Chat::with(json!({
+		"protocolVersion": 1,
+		"agentInfo": {"name": "Claude Code", "version": "1"},
+	}));
+	chat.app.launch.agent.id = "claude".to_owned();
+	let text = "native paste line\n".repeat(10) + "last line";
+	chat.app.draft.composer.set("🦀 replace this", None);
+	chat.app.render(&mut chat.ui);
+	// The host clears the selection, then offers the clipboard via OSC 5522.
+	chat.event(&json!({
+		"ev": "edit", "sf": SURFACE, "id": INPUT, "text": "",
+		"from": 3, "to": 15, "cursor": 3, "len": 15,
+	}));
+	let mime = STANDARD.encode("text/plain");
+	let data = STANDARD.encode(&text);
+	for packet in [
+		"type=read:status=OK",
+		&format!("type=read:status=DATA:mime=Lg==;{mime}"),
+		"type=read:status=DONE",
+		&format!("type=read:status=DATA:mime={mime};{data}"),
+		"type=read:status=DONE",
+	] {
+		chat
+			.app
+			.input(&mut chat.ui, tern_sdk::Input::Clipboard(packet.as_bytes().to_vec()));
+	}
+	assert_eq!(chat.app.draft.composer.text, "🦀 \u{f15c} #1");
+
+	chat.act("dock.composer.editor.bar.send", "click", Value::Null);
+	let expected = format!("🦀 {text}");
+	let sent = chat.wire(1);
+	assert_eq!(sent[0]["method"], "session/prompt");
+	assert_eq!(sent[0]["params"]["prompt"][0]["text"], expected);
+	assert_eq!(chat.app.draft.composer.history(), &[expected]);
+}
+
+#[test]
+fn a_wake_replay_sends_its_literal_draft_and_keeps_the_next_edit() {
+	const INPUT: &str = "dock.composer.editor.line.input";
+	let mut chat = Chat::agy();
+	let text = "replayed line\n".repeat(10) + "last line";
+	chat.app.render(&mut chat.ui);
+	chat.event(&json!({
+		"ev": "edit", "sf": SURFACE, "id": INPUT, "len": 0, "from": 0, "to": 0,
+		"text": text, "cursor": text.len(),
+	}));
+	chat.event(&json!({"ev": "send", "sf": SURFACE, "id": INPUT, "text": text}));
+	chat.event(&json!({
+		"ev": "edit", "sf": SURFACE, "id": INPUT, "len": 0, "from": 0, "to": 0,
+		"text": "next", "cursor": 4,
+	}));
+	assert_eq!(chat.prompted(1), [text.as_str()]);
+	assert_eq!(chat.app.draft.composer.history(), &[text]);
+	assert_eq!(chat.app.draft.composer.text, "next");
+	assert_eq!(chat.app.draft.composer.folded().count(), 0);
+}
+
+#[test]
+fn a_long_draft_editor_writeback_stays_open_for_editing() {
+	const INPUT: &str = "dock.composer.editor.line.input";
+	let mut chat = Chat::agy();
+	chat.app.draft.composer.set("original", None);
+	chat.app.render(&mut chat.ui);
+	let text = "edited line\n".repeat(10) + "last line";
+	chat.event(&json!({
+		"ev": "edit", "sf": SURFACE, "id": INPUT, "len": 8, "from": 0, "to": 8,
+		"text": text, "cursor": 6,
+	}));
+	assert_eq!(chat.app.draft.composer.text, text);
+	assert_eq!(chat.app.draft.composer.cursor, 6);
+	assert_eq!(chat.app.draft.composer.folded().count(), 0);
 }
 
 #[test]
@@ -1113,7 +1236,11 @@ impl Chat {
 	/// The user runs `act` with `value` on node `id`, as Tern reports it.
 	fn act(&mut self, id: &str, act: &str, value: Value) {
 		self.app.render(&mut self.ui);
-		let event = json!({"ev": "action", "sf": SURFACE, "id": id, "act": act, "value": value});
+		self.event(&json!({"ev": "action", "sf": SURFACE, "id": id, "act": act, "value": value}));
+	}
+
+	/// One event delivered by the host to the rendered surface.
+	fn event(&mut self, event: &Value) {
 		let bytes = format!("\x1b_tsp;e;{event}\x1b\\").into_bytes();
 		self.input.send(bytes).expect("the terminal");
 		let input = self
@@ -1121,8 +1248,8 @@ impl Chat {
 			.tern
 			.next(Some(Duration::ZERO))
 			.expect("reading the terminal")
-			.expect("the action");
-		assert!(matches!(input, tern_sdk::Input::Msg(..)), "nothing on {id} takes {act}");
+			.expect("the event");
+		assert!(matches!(input, tern_sdk::Input::Msg(..)), "no handler for {event}");
 		self.app.input(&mut self.ui, input);
 	}
 

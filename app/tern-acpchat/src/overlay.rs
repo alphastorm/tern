@@ -88,6 +88,8 @@ pub enum Effect {
 	Logout,
 	/// Switch to the read-only transcript of this launch.
 	ViewChild(String),
+	/// Put a folded paste into the draft for editing.
+	Unfold(usize),
 	/// Answer agent request `id` (Cursor sheets) with `result`.
 	Respond {
 		/// The request id.
@@ -147,13 +149,14 @@ impl Scope {
 	}
 }
 
-/// What a key or event did to an overlay (the top overlay takes every
-/// key).
+/// What a key or event did to an overlay.
 pub enum Step {
 	/// Handled; the overlay stays.
 	Stay,
 	/// Handled; the overlay closes.
 	Close,
+	/// Close the overlay and pass the key on.
+	Leave,
 	/// Handled; the overlay stays and the app runs the effect.
 	Run(Effect),
 	/// Handled; the overlay closes and the app runs the effect.
@@ -262,8 +265,10 @@ impl Stack {
 	pub fn open(&mut self, overlay: impl Into<Box<dyn Overlay>>) {
 		let overlay = overlay.into();
 		self.list.retain(|o| o.key() != overlay.key());
+		if overlay.modal() {
+			self.composer = false;
+		}
 		self.list.push(overlay);
-		self.composer = false;
 	}
 
 	/// Closes the overlay `key`; whether one was open.
@@ -306,7 +311,7 @@ impl Stack {
 	/// Whether the composer folds under a docked question that holds the
 	/// keys.
 	pub fn folded(&self) -> bool {
-		self.list.iter().any(|o| o.docked()) && !self.lent()
+		self.list.iter().any(|o| o.docked()) && !self.composer
 	}
 
 	/// Hands `feed` to overlay `key`, when open.
@@ -318,14 +323,18 @@ impl Stack {
 
 	/// A key for the top overlay, unless it lent the composer the keys.
 	pub fn key_press(&mut self, key: &Key) -> Outcome {
-		if self.lent() {
-			return Outcome::Pass;
+		while !self.lent() {
+			let Some(top) = self.list.last_mut() else {
+				break;
+			};
+			let step = top.key_press(key);
+			if matches!(step, Step::Leave) {
+				self.list.pop();
+			} else {
+				return Outcome::Taken(self.apply(self.list.len() - 1, step));
+			}
 		}
-		let Some(top) = self.list.last_mut() else {
-			return Outcome::Pass;
-		};
-		let step = top.key_press(key);
-		Outcome::Taken(self.apply(self.list.len() - 1, step))
+		Outcome::Pass
 	}
 
 	/// Pasted text for the top overlay's field, unless it lent the composer
@@ -349,7 +358,7 @@ impl Stack {
 	fn apply(&mut self, at: usize, step: Step) -> Option<Effect> {
 		match step {
 			Step::Stay => None,
-			Step::Close => {
+			Step::Close | Step::Leave => {
 				self.list.remove(at);
 				None
 			},

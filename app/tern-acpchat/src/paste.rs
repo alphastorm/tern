@@ -5,12 +5,11 @@
 //!
 //! Once the chat's surface is open, the app writes [`Paste::start`]'s bytes
 //! with `Session::write_raw`: `CSI ? 5522 h` turns on paste events. From then
-//! on Tern no longer types a paste into the pane (not even as a bracketed
-//! paste) unless it lands natively in the focused `editor` (plain clipboard
-//! text does). Everything else — a screenshot, copied files, a paste while
-//! the editor isn't focused — is announced as OSC 5522 packets: `status=OK`,
-//! one `DATA` with `mime=.` listing the MIME types (`text/plain`,
-//! `image/png`, `text/uri-list`), `DONE`, each a one-time password attached.
+//! on Tern offers the paste as OSC 5522 packets instead of bracketed text.
+//! A native selection is cleared by an `edit` first, but the paste still
+//! arrives as `status=OK`, one `DATA` with `mime=.` listing the MIME types
+//! (`text/plain`, `image/png`, `text/uri-list`), and `DONE`, each with a
+//! one-time password attached.
 //! They arrive as `Input::Clipboard(payload)`. Feed each to [`Paste::feed`]
 //! and send [`PasteStep::Write`] back through `write_raw` to request the
 //! chosen type. [`PasteStep::Attach`] and [`PasteStep::Text`] carry the

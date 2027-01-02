@@ -24,6 +24,7 @@ use crate::{
 		auth::Method,
 		completion,
 		link::Link,
+		pasted::{self, Pasted},
 		permission::Permission,
 		picker,
 		plan::PlanSheet,
@@ -170,11 +171,7 @@ impl App {
 						// A question's text field on top takes it, as it takes
 						// typing.
 						PasteStep::Text(text) if self.overlays.paste(&text) => {},
-						PasteStep::Text(text) if self.draft.composer.attach_paths(&text) => {},
-						PasteStep::Text(text) => {
-							let at = self.draft.composer.cursor;
-							self.draft.composer.splice(at, at, &text);
-						},
+						PasteStep::Text(text) => self.paste_draft(&text),
 					}
 				}
 			},
@@ -191,6 +188,7 @@ impl App {
 	/// the composer.
 	fn key(&mut self, ui: &mut Ui, key: &Key) {
 		if key.is("ctrl+c") && self.screen.child.is_none() {
+			self.overlays.close(pasted::KEY);
 			return self.ctrl_c(ui);
 		}
 		match self.overlays.key_press(key) {
@@ -229,16 +227,24 @@ impl App {
 		if let Some(shortcut) = shortcut(key, self.draft.composer.text.is_empty()) {
 			return self.shortcut(ui, shortcut, armed);
 		}
-		if key.name == "paste"
-			&& key
-				.text
-				.as_deref()
-				.is_some_and(|s| self.draft.composer.attach_paths(s))
-		{
+		if key.name == "paste" {
+			if let Some(text) = &key.text {
+				self.paste_draft(text);
+			}
 			return;
 		}
 		if self.draft.composer.key(key) == KeyResult::Submit {
 			self.submit_draft(ui, Delivery::Interrupt);
+		}
+	}
+
+	/// Pastes into the draft, not an overlay's field.
+	fn paste_draft(&mut self, text: &str) {
+		self.overlays.close(pasted::KEY);
+		let composer = &mut self.draft.composer;
+		if !composer.attach_paths(text) {
+			let at = composer.cursor;
+			composer.paste(at, at, text);
 		}
 	}
 
@@ -423,8 +429,14 @@ impl App {
 			dock::Action::Back => self.screen.child = None,
 			dock::Action::Move(cwd) => self.move_session(ui, cwd),
 			_ if self.screen.child.is_some() => {},
-			dock::Action::Edit(edit) => self.draft.composer.edit_draft(&edit),
-			dock::Action::Undo => self.draft.composer.undo(),
+			dock::Action::Edit(edit) => {
+				self.overlays.close(pasted::KEY);
+				self.draft.composer.edit_draft(&edit);
+			},
+			dock::Action::Undo => {
+				self.overlays.close(pasted::KEY);
+				self.draft.composer.undo();
+			},
 			dock::Action::Send(text) => {
 				if text == self.draft.composer.text {
 					self.submit_draft(ui, Delivery::Interrupt);
@@ -442,6 +454,12 @@ impl App {
 			},
 			dock::Action::Unqueue => self.unqueue(),
 			dock::Action::Detach(i) => self.draft.composer.detach(i),
+			dock::Action::PreviewPaste(number) => {
+				if let Some(paste) = self.draft.composer.folded_paste(number) {
+					let card = format!("dock.composer.editor.chips.p{number}");
+					self.overlays.open(Pasted { paste: paste.clone(), card });
+				}
+			},
 		}
 	}
 
@@ -497,6 +515,7 @@ impl App {
 				);
 			},
 			Effect::ViewChild(id) => self.view_child(&id),
+			Effect::Unfold(number) => self.draft.composer.unfold(number),
 			Effect::Authenticate(Method::Agent(id)) => {
 				self.request(
 					acp::AGENT_METHOD_NAMES.authenticate,

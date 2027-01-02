@@ -580,23 +580,17 @@ fn a_picture_pasted_into_the_draft_lands_at_its_caret_once_the_program_attaches_
 	}
 }
 
-#[test]
-fn clicking_a_paste_chip_opens_it_editable_and_ctrl_g_unfolds_nerd_icon_pastes() {
+/// Boots an editor with a paste card and the matching range in `draft`.
+fn open_ranged_paste(name: &str, draft: &str, start: usize, pasted: &str) -> Session<Tern> {
 	let args = vec![String::from("--dir"), std::env::temp_dir().to_string_lossy().into_owned()];
 	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
 	let viewport = Viewport { width: 1280.0, height: 800.0, scale: 1.0 };
 	session
-		.open(
-			"draft-paste-edit",
-			std::env::temp_dir().join("stencil-draft-paste-edit"),
-			viewport,
-			false,
-			"",
-		)
+		.open(name, std::env::temp_dir().join(format!("stencil-{name}")), viewport, false, "")
 		.expect("tern boots");
-	let pasted = "sooo line 1\nI know line 2\nline 3";
 	let fixture_dir = tempfile::tempdir().expect("temp dir");
 	let fixture = fixture_dir.path().join("paste-edit.jsonl");
+	let end = start + format!("{TXT} #1").encode_utf16().count();
 	let chips = json!({
 		"id": "chips", "k": "row", "p": {"role": "omp.composer.chips"}, "c": [
 			{"id": "c1", "k": "card", "p": {
@@ -612,9 +606,9 @@ fn clicking_a_paste_chip_opens_it_editable_and_ctrl_g_unfolds_nerd_icon_pastes()
 	let line = json!({
 		"id": "line", "k": "row", "p": {"role": "omp.composer.line"}, "c": [
 			{"id": "ed", "k": "editor", "p": {
-				"text": format!("{TXT} #1 "), "cursor": 5,
+				"text": draft, "cursor": draft.encode_utf16().count(),
 				"decor": [
-					{"from": 0, "to": 4, "s": "accent strong", "atom": true,
+					{"from": start, "to": end, "s": "accent strong", "atom": true,
 						"richAtom": {"type": "paste", "n": 1, "content": pasted}, "plain": pasted},
 				],
 			}},
@@ -643,7 +637,13 @@ fn clicking_a_paste_chip_opens_it_editable_and_ctrl_g_unfolds_nerd_icon_pastes()
 	for line in ["ready", &play, "wait 400"] {
 		run(&mut session, line);
 	}
+	session
+}
 
+#[test]
+fn clicking_a_paste_chip_opens_it_editable_and_ctrl_g_unfolds_nerd_icon_pastes() {
+	let pasted = "sooo line 1\nI know line 2\nline 3";
+	let mut session = open_ranged_paste("draft-paste-edit", &format!("{TXT} #1 "), 0, pasted);
 	// Clicking the paste chip opens Tern's editable draft editor with its full
 	// text, and saving sends `change` back to the card.
 	for line in ["click [data-role=\"omp.composer.chip\"]", "wait 100"] {
@@ -673,5 +673,24 @@ fn clicking_a_paste_chip_opens_it_editable_and_ctrl_g_unfolds_nerd_icon_pastes()
 	let full = state(&mut session)["draft"].clone();
 	assert_eq!(full["text"], format!("{pasted} "));
 	assert!(!full["text"].as_str().unwrap().contains(TXT));
+	assert_eq!(full["attachments"]["cards"][0]["shown"], false);
+}
+
+#[test]
+fn ctrl_g_expands_only_the_decorated_paste_marker() {
+	let label = format!("{TXT} #1");
+	let prefix = format!("🦀 Literal {label}; paste: ");
+	let pasted = "line one\nline two";
+	let draft = format!("{prefix}{label}.");
+	let mut session =
+		open_ranged_paste("draft-paste-range", &draft, prefix.encode_utf16().count(), pasted);
+
+	for line in [CTRL_G, "wait 100"] {
+		run(&mut session, line);
+	}
+	let want = format!("{prefix}{pasted}.");
+	let full = state(&mut session)["draft"].clone();
+	assert_eq!(full["text"], want);
+	assert_eq!(full["caret"], want.len());
 	assert_eq!(full["attachments"]["cards"][0]["shown"], false);
 }

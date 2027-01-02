@@ -1,7 +1,7 @@
 //! The focused editor as hosts drive it: native editing, the host's text
 //! system and IME composition.
 
-use std::rc::Weak;
+use std::{ops::Range, rc::Weak};
 
 use stencil_ui::ClipboardData;
 
@@ -567,9 +567,7 @@ impl View {
 		let doc = surface.doc();
 		let mut attachments =
 			composer::composer_node(&st, doc).map_or_default(|col| attachments(doc, col));
-		if let Some(editor) = doc.get(node) {
-			unfolded(editor, &mut attachments);
-		}
+		unfolded(&text, kinds::editor::paste_expansions(m, ui.now), &mut attachments);
 		Some(Draft { node: node.to_owned(), text, cursor, attachments })
 	}
 
@@ -691,21 +689,24 @@ pub struct Draft {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
 	/// Its label, the exact text standing for it in the draft (`📷 #1`).
-	pub label:     String,
+	pub label:           String,
 	/// What it is.
-	pub kind:      AttachmentKind,
+	pub kind:            AttachmentKind,
 	/// The picture's blob id (an image's; a video's contact sheet).
-	pub blob:      Option<String>,
+	pub blob:            Option<String>,
 	/// Normalized waveform amplitude peaks (`0..=255`) for audio attachments.
-	pub peaks:     Vec<u8>,
+	pub peaks:           Vec<u8>,
 	/// Pasted text's first lines.
-	pub preview:   Option<String>,
+	pub preview:         Option<String>,
 	/// The card's caption (`800x600`, `+42 lines`).
-	pub caption:   Option<String>,
+	pub caption:         Option<String>,
 	/// Pasted text's full content, when the program sends it: the `plain`
 	/// of the composer editor's `decor` range over the label, else the
 	/// card's `expansion`.
-	pub expansion: Option<String>,
+	pub expansion:       Option<String>,
+	/// Byte range in [`Draft::text`] owned by this paste. A legacy card
+	/// with only `expansion` has no range.
+	pub expansion_range: Option<Range<usize>>,
 }
 
 /// What an [`Attachment`] is.
@@ -825,27 +826,22 @@ fn attachments(doc: &Document, col: &Node) -> Vec<Attachment> {
 				preview,
 				caption,
 				expansion: props.str("expansion").map(str::to_owned),
+				expansion_range: None,
 			})
 		})
 		.collect()
 }
 
-/// Gives each pasted text among `attachments` the `plain` of the `decor`
-/// range over its label in composer editor `editor`: the text that label
-/// stands for (omp sends it there, on the range it owns, rather than on the
-/// card). Paste `decor` entries (`richAtom.type == "paste"`) still unfold
-/// even if the card's label changed or no card was drawn.
-fn unfolded(editor: &Node, attachments: &mut Vec<Attachment>) {
-	let text = editor.text();
-	for decor in Props(editor.props()).arr("decor") {
-		let Some(d) = decor.as_object().map(Props) else {
-			continue;
-		};
-		let (Some(plain), Some(from), Some(to)) = (d.str("plain"), d.count("from"), d.count("to"))
-		else {
-			continue;
-		};
-		let Some(label) = text.get(utf16_to_byte(text, from)..utf16_to_byte(text, to)) else {
+/// Associates each paste's full text with its exact range. A `paste` rich
+/// atom still unfolds when it has no card.
+fn unfolded<'a>(
+	text: &str,
+	pastes: impl Iterator<Item = (Range<usize>, &'a str, bool)>,
+	attachments: &mut Vec<Attachment>,
+) {
+	for (units, plain, paste) in pastes {
+		let range = utf16_to_byte(text, units.start)..utf16_to_byte(text, units.end);
+		let Some(label) = text.get(range.clone()).filter(|label| !label.is_empty()) else {
 			continue;
 		};
 		if let Some(a) = attachments
@@ -853,15 +849,17 @@ fn unfolded(editor: &Node, attachments: &mut Vec<Attachment>) {
 			.find(|a| a.kind == AttachmentKind::Text && a.label == label)
 		{
 			a.expansion = Some(plain.to_owned());
-		} else if d.obj("richAtom").and_then(|a| a.str("type")) == Some("paste") {
+			a.expansion_range = Some(range);
+		} else if paste {
 			attachments.push(Attachment {
-				label:     label.to_owned(),
-				kind:      AttachmentKind::Text,
-				blob:      None,
-				peaks:     Vec::new(),
-				preview:   None,
-				caption:   None,
-				expansion: Some(plain.to_owned()),
+				label:           label.to_owned(),
+				kind:            AttachmentKind::Text,
+				blob:            None,
+				peaks:           Vec::new(),
+				preview:         None,
+				caption:         None,
+				expansion:       Some(plain.to_owned()),
+				expansion_range: Some(range),
 			});
 		}
 	}

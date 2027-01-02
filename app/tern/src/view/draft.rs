@@ -261,7 +261,7 @@ pub fn open(app: &mut Tern, pane: u64) -> bool {
 	let label = tr!("stage.draft.draft_program", name = &name, program = program.as_str());
 	let (root, body, strip) = mount_card(app, &name, &program, label.into(), Header::Composer);
 	let mut att = attach::Attach::new(strip, draft.attachments);
-	let unfold = att.unfold(&draft.text);
+	let unfold = att.unfold(&draft.text, 0);
 	let mut text = draft.text;
 	unfold.apply_to_string(&mut text);
 	let caret = unfold.map(draft.cursor, Bias::Before);

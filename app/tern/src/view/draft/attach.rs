@@ -35,7 +35,7 @@
 //! Pictures decode off the window's thread (once per blob while the editor
 //! is open; [`poll`] takes them in).
 
-use std::cmp::Reverse;
+use std::{cmp::Reverse, ops::Range};
 
 use stencil_code::{Atom, AtomHover, AtomKind, Mode};
 use stencil_editor::{FileHandle, Position};
@@ -324,21 +324,25 @@ impl Attach {
 		}
 	}
 
-	/// The edit putting the pasted text the program sent whole in place of
-	/// each of its labels in `text` (the draft the editor opens with, a
-	/// paste the program took); their cards hide while the labels are gone.
-	pub(super) fn unfold(&mut self, text: &str) -> ChangeSet {
-		let mut hits: Vec<(usize, &str, &str)> = self
-			.list
-			.iter()
-			.filter(|a| a.kind == AttachmentKind::Text)
-			.filter_map(|a| Some((a.label.as_str(), a.expansion.as_deref()?)))
-			.flat_map(|(label, whole)| {
-				text
-					.match_indices(label)
-					.map(move |(at, _)| (at, label, whole))
-			})
-			.collect();
+	/// Expands pastes in this slice of the program's draft. A ranged paste
+	/// owns only its decoration, not any lookalike label elsewhere.
+	pub(super) fn unfold(&mut self, text: &str, offset: usize) -> ChangeSet {
+		let mut hits = Vec::new();
+		for a in self.list.iter().filter(|a| a.kind == AttachmentKind::Text) {
+			let Some(whole) = a.expansion.as_deref() else {
+				continue;
+			};
+			let label = a.label.as_str();
+			if let Some(range) = &a.expansion_range {
+				if let Some(at) = range.start.checked_sub(offset)
+					&& text.get(at..range.end - offset) == Some(label)
+				{
+					hits.push((at, label, whole));
+				}
+			} else {
+				hits.extend(text.match_indices(label).map(|(at, _)| (at, label, whole)));
+			}
+		}
 		// A label that begins a longer one (`📄 #1`, `📄 #12`) yields to it.
 		hits.sort_unstable_by_key(|&(at, label, _)| (at, Reverse(label.len())));
 		let mut changes = ChangeSet::builder(text.len());
@@ -353,6 +357,13 @@ impl Attach {
 		}
 		changes.finish()
 	}
+
+	/// Whether an attachment is gone, and whether its strip card can hide.
+	fn presence(&self, a: &Attachment, text: &str) -> (bool, bool) {
+		let expanded = self.expanded.contains(&a.label);
+		let gone = (expanded && a.expansion_range.is_some()) || !text.contains(&a.label);
+		(gone, gone && expanded)
+	}
 }
 
 /// What the control protocol's `state` says of the attachments: each card's
@@ -363,8 +374,7 @@ pub(super) fn state(att: &Attach, text: &str) -> serde_json::Value {
 		.list
 		.iter()
 		.map(|a| {
-			let gone = !text.contains(&a.label);
-			let off = gone && att.expanded.contains(&a.label);
+			let (gone, off) = att.presence(a, text);
 			serde_json::json!({
 				"label": a.label,
 				"kind": match a.kind {
@@ -454,40 +464,36 @@ pub(super) fn sync(app: &mut Tern) {
 		return;
 	}
 	open.att.seq = now;
-	let Some(composer) = open.composer() else {
+	if open.composer().is_none() {
+		return;
+	}
+	let Some(draft) = super::draft(app, pane) else {
 		return;
 	};
-	let node = composer.node.clone();
-	let text = composer_text(app, pane, &node);
 	let Some(open) = app.draft.open.as_mut() else {
 		return;
 	};
 	let mut landed = None;
-	if let Some(text) = text
-		&& let super::Source::Composer(composer) = &mut open.source
-		&& let Some(watch) = open.att.watch.take_if(|w| w.before != text)
+	if let super::Source::Composer(composer) = &mut open.source
+		&& let Some(watch) = open.att.watch.take_if(|w| w.before != draft.text)
 	{
 		app.ui.cancel_timer_for(open.att.strip, watch.timer);
-		landed = Some(inserted(&watch.before, &text).to_owned());
+		let range = inserted(&watch.before, &draft.text);
+		landed = Some((range.start, draft.text[range].to_owned()));
 		// The composer holds what it inserted too, wherever its caret was:
 		// the close puts the draft back whatever it holds then.
-		composer.was = (text, usize::MAX);
+		composer.was = (draft.text, usize::MAX);
 	}
-	let attachments = super::draft(app, pane).map(|d| d.attachments);
-	let Some(open) = app.draft.open.as_mut() else {
-		return;
-	};
-	let relisted = attachments
-		.filter(|list| *list != open.att.list)
-		.map(|list| {
-			open.att.list = list;
-		});
-	if let Some(mut text) = landed.filter(|t| !t.is_empty()) {
+	let relisted = draft.attachments != open.att.list;
+	if relisted {
+		open.att.list = draft.attachments;
+	}
+	if let Some((offset, mut text)) = landed.filter(|(_, text)| !text.is_empty()) {
 		tracing::debug!(bytes = text.len(), "draft editor: the program took a paste");
-		open.att.unfold(&text).apply_to_string(&mut text);
+		open.att.unfold(&text, offset).apply_to_string(&mut text);
 		insert(app, &text, EditKind::Paste);
 	}
-	if relisted.is_some() {
+	if relisted {
 		relist(app);
 	}
 }
@@ -502,7 +508,7 @@ fn composer_text(app: &Tern, pane: u64, node: &str) -> Option<String> {
 
 /// What `now` holds that `before` did not: what lies between their common
 /// start and end.
-fn inserted<'a>(before: &str, now: &'a str) -> &'a str {
+fn inserted(before: &str, now: &str) -> Range<usize> {
 	let mut start = 0;
 	for ((at, a), b) in before.char_indices().zip(now.chars()) {
 		if a != b {
@@ -518,7 +524,7 @@ fn inserted<'a>(before: &str, now: &'a str) -> &'a str {
 		}
 		end += a.len_utf8();
 	}
-	&is[..is.len() - end]
+	start..(now.len() - end)
 }
 
 /// Resolves the visual representation for attachment `a` from cached thumbs.
@@ -540,8 +546,7 @@ fn sync_strip(ui: &mut stencil_ui::Document, open: &super::Open) {
 	let text = (!att.list.is_empty()).then(|| open.doc.borrow().text.to_string());
 	let mut shown = false;
 	let cards = att.list.iter().map(|a| {
-		let gone = !text.as_deref().is_some_and(|text| text.contains(&a.label));
-		let off = gone && att.expanded.contains(&a.label);
+		let (gone, off) = att.presence(a, text.as_deref().unwrap_or_default());
 		shown |= !off;
 		CardProps {
 			label: a.label.clone(),
