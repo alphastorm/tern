@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - The context meter in agent chats shows how often the conversation was compacted (`1M ×2`), as in omp chats
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
