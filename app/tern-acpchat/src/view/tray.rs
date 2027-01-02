@@ -1014,7 +1014,7 @@ mod tests {
 			let tray = node(t, chat, now);
 			let outcome = tools::testkit::all(&tray, "text")
 				.into_iter()
-				.find(|n| n.props()["role"] == "omp.tray.outcome")
+				.find(|n| n.props().get("role").and_then(Value::as_str) == Some("omp.tray.outcome"))
 				.unwrap();
 			said(outcome).unwrap()
 		};

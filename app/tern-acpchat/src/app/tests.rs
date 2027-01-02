@@ -3562,7 +3562,8 @@ fn the_agents_roster_uses_the_pane_width_when_opening_and_resizing() {
 			"rawInput":{"Role":"Review", "Prompt":"Check the parser"}});
 		t.apply(serde_json::from_value(launch).unwrap(), 1_100, &mut |_, _| None);
 	}
-	t.agy_launch("worker").expect("the agy launch announces the child");
+	t.agy_launch("worker")
+		.expect("the agy launch announces the child");
 	let step = json!({"type":"PLANNER_RESPONSE", "step_index":1,
 		"created_at":"1970-01-01T00:00:01Z", "model":"fixture-model", "content":"Checked.",
 		"tool_calls":[{"name":"read_file", "args":{"Path":"parser.rs"}}]});
