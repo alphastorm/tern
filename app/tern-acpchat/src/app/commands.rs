@@ -351,7 +351,7 @@ impl App {
 
 	/// The subagent roster.
 	pub(super) fn open_roster(&mut self) {
-		let roster = Roster::new(self.subagent_rows());
+		let roster = Roster::new(self.subagent_rows()).narrow(self.screen.narrow);
 		self.overlays.open(roster);
 	}
 
