@@ -288,6 +288,7 @@ const ROLES: &[(&str, Icon)] = &[
 	("bash", Icon::Terminal),
 	("shell", Icon::Terminal),
 	("eval", Icon::Code),
+	("workflow", Icon::Branch),
 	("python", Icon::AppPython),
 	("edit", Icon::Pen),
 	("write", Icon::FilePlus),

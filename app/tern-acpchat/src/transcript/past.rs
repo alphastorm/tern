@@ -288,8 +288,8 @@ impl Transcript {
 							.extend(ready.into_iter().map(|image| (id.clone(), image)));
 					}
 				},
-				Step::SystemMessage { content: Some(text), .. } => {
-					if let Some(result) = agy::task_result(&text, session) {
+				Step::SystemMessage { .. } => {
+					if let Some(result) = step.task_result(session) {
 						let id = called(&records, result.index);
 						self.with_tool(&id, |tool| result.finish(tool));
 					}
@@ -306,7 +306,7 @@ impl Transcript {
 						self.with_turn(0, |turn, _| turn.blocks.push(Block::Notice(notice)));
 					}
 				},
-				Step::SystemMessage { content: None, .. } | Step::Ignored => {},
+				Step::Ignored => {},
 			}
 		}
 		self.seal(records.between(asked_at, sent_since), &observed);
@@ -390,14 +390,12 @@ impl Transcript {
 			});
 	}
 
-	/// Whether agy has said that call `id` is done without saying what it
-	/// returned.
+	/// Whether agy's ACP result left something to recover from disk.
 	pub fn unanswered(&self, id: &str) -> bool {
 		self.tool(id).is_some_and(|tool| {
 			tool.parent.is_none()
-				&& tool.status == ToolStatus::Done
-				&& tool.content.is_empty()
-				&& !launch(tool)
+				&& ((tool.status == ToolStatus::Done && tool.content.is_empty() && !launch(tool))
+					|| (tool.status == ToolStatus::Error && tool.name == "workflow"))
 		})
 	}
 
@@ -421,6 +419,14 @@ impl Transcript {
 					}
 				},
 				Step::Checkpoint(checkpoint) => self.compact(&checkpoint, &records, session),
+				Step::SystemMessage { .. } => {
+					if let Some(result) = step.task_result(session).filter(|task| task.is_workflow())
+						&& let Some(id) = records.call(result.index)
+					{
+						self.with_tool(id, |tool| result.finish(tool));
+						self.track_job(id);
+					}
+				},
 				_ => {},
 			}
 		}

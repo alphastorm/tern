@@ -938,7 +938,8 @@ fn agent_props(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 		s.build_seq
 	};
 	let name = p.str("name").unwrap_or_default();
-	let enters = cx.env.phone && !name.is_empty();
+	let enters =
+		cx.env.phone && !name.is_empty() && p.str("role") != Some(crate::agents::WORKFLOW_AGENT_ROLE);
 	let fleet = Status::of_agent(status);
 	let task = p.text("task");
 	#[derive(Clone, Copy, PartialEq, Eq, Hash)]

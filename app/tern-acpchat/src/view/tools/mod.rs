@@ -31,6 +31,7 @@ mod shell;
 pub(crate) mod testkit;
 mod todo;
 mod web;
+pub(super) mod workflow;
 
 use std::{
 	fmt::Write as _,
@@ -214,6 +215,7 @@ pub fn key(id: &str) -> String {
 pub fn node(tool: &Tool, cx: &Cx<'_>) -> Node<Msg> {
 	let mut card = match tool.name.as_str() {
 		"bash" => shell::bash(tool, cx),
+		"workflow" => workflow::card(tool, cx),
 		"proc" => shell::proc(tool, cx),
 		"grep" => search::grep(tool, cx),
 		"glob" => search::glob(tool, cx),

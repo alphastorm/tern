@@ -6,7 +6,7 @@
 //! Roles match omp's so
 //! Tern's composer styles apply.
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use serde_json::Value;
 use stencil_acp::{
@@ -318,8 +318,14 @@ fn newest(output: &str) -> Option<String> {
 		.find(|line| !line.is_empty())
 }
 
-/// A running command: what it is for, the newest line it printed, its clock.
+/// A running task: what it is for, its progress, and its clock.
 fn job_row(tool: &crate::model::Tool, now: u64, hook: bool) -> Node<Msg> {
+	let workflow = tool.name == "workflow";
+	let tail = tool.streamed_output().and_then(if workflow {
+		super::tools::workflow::progress
+	} else {
+		newest
+	});
 	let mut row = ui::row()
 		.key(super::tools::key(&tool.id))
 		.role("omp.hud.job")
@@ -328,14 +334,26 @@ fn job_row(tool: &crate::model::Tool, now: u64, hook: bool) -> Node<Msg> {
 	if hook {
 		row = row.child(ui::row().key("hook").role("omp.hud.job.hook"));
 	}
-	let label = ["description", "toolSummary", "command", "CommandLine"]
-		.iter()
-		.find_map(|key| super::tools::input(tool, key))
-		.unwrap_or(&tool.title)
+	let label = if workflow {
+		super::tools::input(tool, "Description").unwrap_or_default()
+	} else {
+		["description", "toolSummary", "command", "CommandLine"]
+			.iter()
+			.find_map(|key| super::tools::input(tool, key))
+			.unwrap_or(&tool.title)
+	};
+	let unnamed = || {
+		if workflow {
+			stencil_i18n::tr!("view_tools_workflow.title")
+		} else {
+			"Bash".into()
+		}
+	};
+	let label = label
 		.trim()
 		.lines()
 		.next()
-		.unwrap_or("Bash");
+		.map_or_else(unnamed, Cow::Borrowed);
 	row.child(ui::row().key("dot").role("omp.hud.job.dot"))
 		.child(
 			ui::text(&label[..label.floor_char_boundary(240)])
@@ -344,7 +362,7 @@ fn job_row(tool: &crate::model::Tool, now: u64, hook: bool) -> Node<Msg> {
 				.truncate("end")
 				.wrap("none"),
 		)
-		.children(tool.streamed_output().and_then(newest).map(|line| {
+		.children(tail.map(|line| {
 			ui::text(line)
 				.key("tail")
 				.role("omp.hud.job.tail")
@@ -359,6 +377,41 @@ fn job_row(tool: &crate::model::Tool, now: u64, hook: bool) -> Node<Msg> {
 				.format("short"),
 		)
 		.into()
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+#[test]
+fn a_workflow_shows_live_progress_above_the_composer() {
+	use super::tools::testkit::{apply, live};
+
+	let mut transcript = live();
+	apply(&mut transcript, &[serde_json::json!({
+		"sessionUpdate": "tool_call", "toolCallId": "flow", "name": "run_workflow",
+		"title": "Run run_workflow", "kind": "other", "status": "in_progress",
+		"rawInput": {"Description": "Ask two questions", "Script": "print(4)"}
+	})]);
+	assert!(
+		transcript.printed(
+			"flow",
+			"- [phase] Warm up\n- [agent:self] Capital: done: \"Paris\"\n- [agent:critic] Sum: \
+			 running\n"
+				.to_owned(),
+		)
+	);
+	let job = transcript.jobs().next().expect("a running workflow");
+	let row = job_row(job, 2_000, true);
+	let bit = |role: &str| {
+		row.child_nodes()
+			.iter()
+			.find(|node| node.props()["role"] == role)
+			.map(|node| node.props()["text"].clone())
+	};
+	assert_eq!(bit("omp.hud.job.name"), Some("Ask two questions".into()));
+	assert_eq!(bit("omp.hud.job.tail"), Some("Warm up · 1 of 2 agents done".into()));
+	apply(&mut transcript, &[serde_json::json!({
+		"sessionUpdate": "tool_call_update", "toolCallId": "flow", "status": "completed"
+	})]);
+	assert!(transcript.jobs().next().is_none(), "a finished workflow leaves the composer");
 }
 
 /// The working row: spinner, elapsed time, label and Stop.

@@ -2,6 +2,7 @@
 //! command has ended. One that takes longer goes to the background after some
 //! seconds (`WaitMsBeforeAsync`, 10 in most calls), and from then on `agy`
 //! writes what it prints to `tasks/task-<step>.log` of the conversation.
+//! Workflows rewrite their task log instead of appending to it.
 
 use std::{
 	collections::HashMap,
@@ -32,7 +33,7 @@ pub(crate) struct Live {
 }
 
 enum Request {
-	Start(String),
+	Start { call: String, snapshot: bool },
 	Finish { call: String, flush: bool },
 }
 
@@ -58,15 +59,17 @@ impl Live {
 	/// Watch only the running calls. One without a result gets a final read.
 	pub(crate) fn track<'a>(
 		&mut self,
-		running: impl Iterator<Item = &'a str>,
+		running: impl Iterator<Item = (&'a str, bool)>,
 		flush: impl Fn(&str) -> bool,
 	) {
-		for call in running {
+		for (call, snapshot) in running {
 			if let Some(seen) = self.calls.get_mut(call) {
 				*seen = true;
 			} else {
 				let call = call.to_owned();
-				let _ = self.requests.send(Request::Start(call.clone()));
+				let _ = self
+					.requests
+					.send(Request::Start { call: call.clone(), snapshot });
 				self.calls.insert(call, true);
 			}
 		}
@@ -103,10 +106,16 @@ impl Live {
 	}
 }
 
-/// How far the log of one command is read.
+/// A task log and its read position (`None` for a rewritten log).
 struct Log {
 	path: PathBuf,
-	read: u64,
+	read: Option<u64>,
+}
+
+struct Task {
+	snapshot: bool,
+	// Until Antigravity stores the step for this call.
+	log:      Option<Log>,
 }
 
 struct Tail<'a> {
@@ -115,8 +124,7 @@ struct Tail<'a> {
 	files:   FileWatch,
 	db:      PathBuf,
 	wal:     PathBuf,
-	// `None` while agy hasn't stored the step for a running call.
-	logs:    HashMap<String, Option<Log>>,
+	tasks:   HashMap<String, Task>,
 }
 
 impl<'a> Tail<'a> {
@@ -128,25 +136,25 @@ impl<'a> Tail<'a> {
 			.join(".gemini/antigravity-cli/conversations")
 			.join(format!("{session}.db"));
 		let wal = db.with_extension("db-wal");
-		Ok(Self { home, session, files, db, wal, logs: HashMap::new() })
+		Ok(Self { home, session, files, db, wal, tasks: HashMap::new() })
 	}
 
-	fn start(&mut self, call: String, tx: &Sender<Report>) -> bool {
+	fn start(&mut self, call: String, snapshot: bool, tx: &Sender<Report>) -> bool {
 		// Subscribe before looking up the step. The database and its WAL can
 		// change independently.
 		self.files.add(&self.db);
 		self.files.add(&self.wal);
-		let mut log = Log::of(self.home, self.session, &call);
+		let mut log = Log::of(self.home, self.session, &call, snapshot);
 		let news = log
 			.as_mut()
 			.is_some_and(|log| log.watch_and_read(&self.files, self.home, &call, tx));
-		self.logs.insert(call, log);
+		self.tasks.insert(call, Task { snapshot, log });
 		self.unwatch_database();
 		news
 	}
 
 	fn finish(&mut self, call: &str, flush: bool, tx: &Sender<Report>) -> bool {
-		let Some(log) = self.logs.remove(call) else {
+		let Some(Task { snapshot, log }) = self.tasks.remove(call) else {
 			return false;
 		};
 		if let Some(log) = &log {
@@ -155,7 +163,7 @@ impl<'a> Tail<'a> {
 		self.unwatch_database();
 		if flush {
 			// The completion can beat the notification of the last write.
-			if let Some(mut log) = log.or_else(|| Log::of(self.home, self.session, call)) {
+			if let Some(mut log) = log.or_else(|| Log::of(self.home, self.session, call, snapshot)) {
 				log.emit(self.home, call, tx);
 			}
 			return tx.send(Report::Flushed).is_ok();
@@ -173,12 +181,13 @@ impl<'a> Tail<'a> {
 		};
 		let stored = touched(&self.db) || touched(&self.wal);
 		let mut news = false;
-		for (call, log) in &mut self.logs {
+		for (call, Task { snapshot, log }) in &mut self.tasks {
 			if let Some(log) = log {
 				if touched(&log.path) {
 					news |= log.emit(self.home, call, tx);
 				}
-			} else if stored && let Some(mut found) = Log::of(self.home, self.session, call) {
+			} else if stored && let Some(mut found) = Log::of(self.home, self.session, call, *snapshot)
+			{
 				news |= found.watch_and_read(&self.files, self.home, call, tx);
 				*log = Some(found);
 			}
@@ -190,7 +199,7 @@ impl<'a> Tail<'a> {
 	}
 
 	fn unwatch_database(&self) {
-		if self.logs.values().all(Option::is_some) {
+		if self.tasks.values().all(|task| task.log.is_some()) {
 			self.files.remove(&self.db);
 			self.files.remove(&self.wal);
 		}
@@ -218,7 +227,7 @@ fn follow(
 		.wait()
 	{
 		let news = match input {
-			In::Request(Request::Start(call)) => tail.start(call, tx),
+			In::Request(Request::Start { call, snapshot }) => tail.start(call, snapshot, tx),
 			In::Request(Request::Finish { call, flush }) => tail.finish(&call, flush, tx),
 			In::Events(events) => tail.changed(&events, tx),
 		};
@@ -229,7 +238,7 @@ fn follow(
 }
 
 impl Log {
-	fn of(home: &Path, session: &str, call: &str) -> Option<Self> {
+	fn of(home: &Path, session: &str, call: &str, snapshot: bool) -> Option<Self> {
 		let step = history::step_for_call(home, session, call)?;
 		let parts = [".gemini", "antigravity-cli", "brain", session, ".system_generated", "tasks"];
 		let tasks = match directory(home.to_owned(), &parts) {
@@ -245,7 +254,7 @@ impl Log {
 		if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
 			return None;
 		}
-		Some(Self { path, read: 0 })
+		Some(Self { path, read: (!snapshot).then_some(0) })
 	}
 
 	fn watch_and_read(
@@ -270,7 +279,7 @@ impl Log {
 		{
 			return false;
 		}
-		match piece(&self.path, &mut self.read) {
+		match piece(&self.path, self.read.as_mut().unwrap_or(&mut 0)) {
 			Ok(text) if !text.is_empty() => tx.send(Report::Output(call.to_owned(), text)).is_ok(),
 			Ok(_) => false,
 			Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -333,7 +342,7 @@ mod tests {
 		let (changed, events) = flume::unbounded();
 		let mut tail = Tail::new(home.path(), history::tests::SESSION, changed).expect("a watch");
 		let (tx, reports) = flume::unbounded();
-		tail.start(CALL.to_owned(), &tx);
+		tail.start(CALL.to_owned(), false, &tx);
 		let mut next = |expected: &str| {
 			let deadline = Instant::now() + Duration::from_secs(4);
 			let mut output = String::new();
@@ -383,7 +392,7 @@ mod tests {
 			assert_eq!(call, CALL);
 			assert_eq!(text, expected);
 		};
-		tail.start(CALL.to_owned(), &tx);
+		tail.start(CALL.to_owned(), false, &tx);
 		expect_output("first\n");
 		File::options()
 			.append(true)
@@ -419,8 +428,8 @@ mod tests {
 		let (changed, events) = flume::unbounded();
 		let mut tail = Tail::new(home.path(), history::tests::SESSION, changed).expect("a watch");
 		let (tx, reports) = flume::unbounded();
-		tail.start(CALL.to_owned(), &tx);
-		tail.start("another-call".to_owned(), &tx);
+		tail.start(CALL.to_owned(), false, &tx);
+		tail.start("another-call".to_owned(), false, &tx);
 		assert!(reports.is_empty());
 		fs::rename(&aside, &db).expect("step becomes visible");
 		let deadline = Instant::now() + Duration::from_secs(4);
@@ -435,6 +444,45 @@ mod tests {
 		};
 		assert_eq!((call.as_str(), text.as_str()), (CALL, "already printed"));
 		assert!(reports.is_empty());
+	}
+
+	#[test]
+	fn a_workflow_log_replaces_earlier_progress() {
+		use crate::view::tools::testkit::{apply, live};
+
+		let home = tempfile::tempdir().expect("home");
+		history::tests::store(home.path());
+		let path = task(home.path());
+		fs::create_dir_all(path.parent().expect("tasks")).expect("agy's folder");
+		let initial = "- [phase] Warm up\n- [agent:self] Sum: pending\n";
+		let running = "- [phase] Warm up\n- [agent:self] Sum: running\n";
+		let done = "- [phase] Warm up\n- [agent:self] Sum: done\n";
+		fs::write(&path, initial).expect("the initial log");
+		let (changed, _events) = flume::unbounded();
+		let mut tail = Tail::new(home.path(), history::tests::SESSION, changed).expect("a watch");
+		let (tx, reports) = flume::unbounded();
+		let mut transcript = live();
+		apply(&mut transcript, &[serde_json::json!({
+			"sessionUpdate": "tool_call", "toolCallId": CALL, "name": "run_workflow",
+			"title": "Run run_workflow", "kind": "other", "status": "in_progress",
+			"rawInput": {"Description": "Ask", "Script": "print(4)"},
+		})]);
+		let mut show = |expected| {
+			let Ok(Report::Output(call, text)) = reports.try_recv() else {
+				panic!("missing {expected:?}");
+			};
+			assert!(transcript.printed(&call, text));
+			assert_eq!(transcript.tool(CALL).and_then(|t| t.streamed_output()), Some(expected));
+		};
+		tail.start(CALL.to_owned(), true, &tx);
+		show(initial);
+		fs::write(&path, running).expect("a same-size rewrite");
+		tail.changed(&[Event::File(path.clone())], &tx);
+		show(running);
+		fs::write(&path, done).expect("a shorter final rewrite");
+		tail.finish(CALL, true, &tx);
+		show(done);
+		assert!(matches!(reports.try_recv(), Ok(Report::Flushed)));
 	}
 
 	#[test]
@@ -469,7 +517,7 @@ mod tests {
 		for text in [&initial, second.as_str(), "!"] {
 			log.write_all(text.as_bytes()).expect("another write");
 			let text = piece(&path, &mut read).expect("another read");
-			assert!(transcript.printed(CALL, &text));
+			assert!(transcript.printed(CALL, text));
 		}
 		let tail = transcript
 			.tool(CALL)

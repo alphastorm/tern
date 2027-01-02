@@ -688,7 +688,7 @@ pub struct Tool {
 	pub took:        Option<u64>,
 	/// Terminal output streamed in `_meta`.
 	pub term:        Option<TermBuf>,
-	/// Output read from Antigravity's running command log.
+	/// Output read from Antigravity's running task log.
 	pub live_output: Option<String>,
 	/// Uploaded images as (content index, blob id): `image` content items
 	/// (a live read's first one from the file it read), and `resource_link`
@@ -745,6 +745,12 @@ impl Tool {
 			.map(|term| term.output.as_str())
 			.filter(|output| !output.is_empty())
 			.or(self.live_output.as_deref())
+	}
+
+	/// A failed workflow's traceback and its live log are separate results.
+	pub(crate) fn accepts_live_output(&self) -> bool {
+		(self.name == "workflow" && self.status == ToolStatus::Error)
+			|| (self.raw_output.is_none() && self.content.is_empty())
 	}
 
 	/// Whether this Bash or Monitor call settled while its process runs on: the
@@ -853,6 +859,18 @@ pub fn tool_name(tool: &Tool) -> Cow<'static, str> {
 		|| (tool.given.is_none() && input("query").is_some() && input("action").is_some())
 	{
 		return Cow::Borrowed("web_search");
+	}
+	let named_workflow = tool
+		.given
+		.as_deref()
+		.map_or(tool.title == "Run run_workflow", |name| name.eq_ignore_ascii_case("run_workflow"));
+	if named_workflow
+		&& input("Description").is_some_and(Value::is_string)
+		&& ["Script", "ScriptPath"]
+			.into_iter()
+			.any(|key| input(key).is_some_and(Value::is_string))
+	{
+		return Cow::Borrowed("workflow");
 	}
 	if let Some(given) = tool.given.as_deref() {
 		return Cow::Borrowed(alias(&given.to_ascii_lowercase(), tool));

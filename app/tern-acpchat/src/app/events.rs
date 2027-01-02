@@ -123,16 +123,16 @@ impl App {
 				.transcript
 				.jobs()
 				.filter(|job| running(job))
-				.map(|job| job.id.as_str()),
+				.map(|job| (job.id.as_str(), job.name == "workflow")),
 			|id| {
 				self
 					.transcript
 					.tool(id)
-					.is_some_and(|t| t.raw_output.is_none() && t.content.is_empty())
+					.is_some_and(crate::model::Tool::accepts_live_output)
 			},
 		);
 		for (call, text) in live.printed() {
-			self.screen.dirty |= self.transcript.printed(&call, &text);
+			self.screen.dirty |= self.transcript.printed(&call, text);
 		}
 		if live.idle() {
 			self.session.live = None;

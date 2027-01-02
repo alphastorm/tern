@@ -47,6 +47,8 @@ use crate::{
 const HUB_ACT: &str = "agents.open";
 /// The prefix of the composer's actions that show an agent (`focus:<id>`).
 const FOCUS_ACT: &str = "focus:";
+/// Workflow reports describe agents but do not identify an openable thread.
+pub(crate) const WORKFLOW_AGENT_ROLE: &str = "omp.tool.workflow.agent";
 /// The prefix of the local actions the menus answer with ([`local`]).
 const LOCAL: &str = "agent:";
 /// Most agents the composer's hold lists ([`list`]); the hub has the rest.
@@ -260,7 +262,7 @@ fn roster(doc: &Document, main: &Node) -> Vec<Agent> {
 	let mut out: Vec<Agent> = Vec::new();
 	let mut stack = vec![main];
 	while let Some(node) = stack.pop() {
-		if node.kind() == Kind::Agent {
+		if node.kind() == Kind::Agent && role(node) != Some(WORKFLOW_AGENT_ROLE) {
 			let p = Props(node.props());
 			if let Some(name) = p.str("name").filter(|n| !n.is_empty()) {
 				let agent = Agent {

@@ -1072,8 +1072,8 @@ impl Transcript {
 		}
 	}
 
-	/// Active processes for the dock. A completed launch alone is not
-	/// evidence that a detached process is still alive.
+	/// Active commands and workflows for the dock. A completed launch alone
+	/// is not evidence that a detached process is still alive.
 	pub fn jobs(&self) -> impl Iterator<Item = &Tool> {
 		self.jobs.iter().filter_map(|id| self.tool(id))
 	}
@@ -1088,7 +1088,7 @@ impl Transcript {
 	fn track_job(&mut self, id: &str) {
 		let running = self.tool(id).is_some_and(|t| {
 			t.detached()
-				|| (t.name == "bash"
+				|| (matches!(t.name.as_str(), "bash" | "workflow")
 					&& t.status == ToolStatus::Running
 					&& t.term.as_ref().is_none_or(|b| !b.ended))
 		});

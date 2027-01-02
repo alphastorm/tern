@@ -25,7 +25,8 @@ use stencil_encoding::base64::{Engine as _, STANDARD};
 use stencil_thread::{Builder, Qos, Wake};
 
 use super::{
-	Picture, REOPENED_PICTURES, Step, directory, log_of, picture, read_picture, tail_until, uuid,
+	Picture, REOPENED_PICTURES, Step, directory, log_of, picture, read_picture,
+	steps::load_workflow_files, tail_until, uuid,
 };
 use crate::model::Tokens;
 
@@ -152,13 +153,16 @@ impl Past {
 	}
 
 	/// Whether the log has the results of `calls`.
-	fn answers(&self, calls: &[String]) -> bool {
+	fn answers(&self, calls: &[String], session: &str) -> bool {
 		calls.iter().all(|id| {
 			self.step_of(id).is_some_and(|step| {
-				self
-					.log
-					.iter()
-					.any(|s| matches!(s, Step::Generic { step_index, .. } if *step_index == step))
+				self.log.iter().any(|s| {
+					matches!(s, Step::Generic { step_index, status, .. }
+						if *step_index == step && status != "RUNNING")
+						|| s
+							.task_result(session)
+							.is_some_and(|result| result.is_workflow() && result.index == step)
+				})
 			})
 		})
 	}
@@ -211,7 +215,7 @@ fn read(
 					Ok(past)
 						if span.end != u64::MAX
 							|| waited >= RESULT
-							|| !past.partial && past.answers(&calls) =>
+							|| !past.partial && past.answers(&calls, &session) =>
 					{
 						break past;
 					},
@@ -252,7 +256,12 @@ fn past_of(home: &Path, session: &str, span: &Range<u64>) -> io::Result<Past> {
 		past
 			.log
 			.iter()
-			.filter_map(Step::index)
+			.filter_map(|s| {
+				s.task_result(session)
+					.filter(super::steps::TaskResult::is_workflow)
+					.map(|task| task.index)
+					.or_else(|| s.index())
+			})
 			.min()
 			.unwrap_or(u64::MAX)
 	};
@@ -260,6 +269,7 @@ fn past_of(home: &Path, session: &str, span: &Range<u64>) -> io::Result<Past> {
 	if span.end != u64::MAX {
 		load_pictures(&root, session, &mut past.log);
 	}
+	load_workflow_files(&root, session, &mut past.log);
 	Ok(past)
 }
 
@@ -471,7 +481,15 @@ fn record(index: u64, kind: Kind, metadata: &[u8]) -> Option<Record> {
 
 #[cfg(test)]
 pub mod tests {
+	use std::fs;
+
+	use serde_json::{Value, json};
+
 	use super::*;
+	use crate::{
+		transcript::Transcript,
+		view::tools::testkit::{all, apply, live, render, tool},
+	};
 
 	/// The conversation [`store`] writes.
 	pub const SESSION: &str = "00000000-0000-0000-0000-000000000001";
@@ -574,6 +592,180 @@ pub mod tests {
 			let steps: Vec<_> = live.log.iter().filter_map(Step::index).collect();
 			assert_eq!(steps, if fourth == next { vec![3, 3] } else { vec![3] });
 		}
+	}
+
+	const FLOW_CALL: &str = "c71809f1-ae58-4aa7-826b-b88f827ffe80";
+
+	fn workflow_disk() -> (tempfile::TempDir, PathBuf) {
+		let home = tempfile::tempdir().expect("home");
+		store(home.path());
+		let generated = home
+			.path()
+			.join(format!(".gemini/antigravity-cli/brain/{SESSION}/.system_generated"));
+		fs::create_dir_all(generated.join("logs")).expect("agy's logs");
+		(home, generated)
+	}
+
+	fn workflow_call(status: &str) -> Value {
+		json!({"sessionUpdate": "tool_call", "toolCallId": FLOW_CALL, "name": "run_workflow",
+			"title": "Run run_workflow", "kind": "other", "status": status,
+			"rawInput": {"Description": "Ask", "Script": "print(4)"}})
+	}
+
+	fn workflow_receipt(outcome: &str, text: &str) -> Value {
+		let content = format!(
+			"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-01T00:01:00Z sender={SESSION}/task-4 \
+			 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{SESSION}/task-4\" {outcome} with \
+			 result:\n{text}\n</SYSTEM_MESSAGE>"
+		);
+		json!({"type": "SYSTEM_MESSAGE", "step_index": 5, "content": content})
+	}
+
+	fn workflow_output(transcript: &Transcript) -> String {
+		let nodes = render(transcript);
+		all(tool(&nodes, FLOW_CALL), "code")[0].props()["text"]
+			.as_str()
+			.expect("printed output")
+			.to_owned()
+	}
+
+	#[test]
+	fn a_workflow_launch_does_not_satisfy_a_read_owing_the_result() {
+		let (home, generated) = workflow_disk();
+		let launch = json!({"type": "GENERIC", "step_index": 4, "status": "RUNNING"});
+		fs::write(generated.join("logs/transcript_full.jsonl"), format!("{launch}\n"))
+			.expect("the only record for the call so far");
+		let pending = past_of(home.path(), SESSION, &(0..u64::MAX)).expect("the launch log");
+		assert_eq!(pending.step_of(FLOW_CALL), Some(4));
+		assert!(!pending.answers(&[FLOW_CALL.to_owned()], SESSION));
+	}
+
+	#[test]
+	fn a_workflow_result_reaches_the_live_card_after_its_launch_was_read() {
+		use std::io::Write as _;
+
+		let (home, generated) = workflow_disk();
+		let mut file = File::create(generated.join("logs/transcript_full.jsonl")).expect("agy's log");
+		writeln!(file, "{}", json!({"type": "GENERIC", "step_index": 4, "status": "RUNNING"}))
+			.expect("the launch");
+		let end = file.stream_position().expect("the previous end");
+		let mut transcript = live();
+		apply(&mut transcript, &[
+			workflow_call("in_progress"),
+			json!({"sessionUpdate": "tool_call_update", "toolCallId": FLOW_CALL, "status": "completed"}),
+		]);
+		let receipt =
+			workflow_receipt("finished", "Duration: 1s\nWorkflow \"Ask\" completed.\nOutput:\nParis");
+		writeln!(file, "{receipt}").expect("the completion");
+		let next = past_of(home.path(), SESSION, &(end..u64::MAX)).expect("the newly logged result");
+		assert!(
+			next.answers(&[FLOW_CALL.to_owned()], SESSION),
+			"the call need not wait for a GENERIC result"
+		);
+		transcript.amend(next, SESSION);
+		assert_eq!(workflow_output(&transcript), "Paris");
+	}
+
+	#[test]
+	fn a_truncated_workflow_shows_its_preview_or_its_own_saved_output() {
+		let (home, generated) = workflow_disk();
+		let receipt = workflow_receipt(
+			"finished",
+			"The tool's output was truncated due to being too long. Full output: file:///other/output.txt\n\
+			 \nHere is a preview with the middle of the output truncated:\n\
+			 Duration: 1s\nWorkflow \"Ask\" completed.\nOutput:\nPreview\nLog: file:///other/task.log",
+		);
+		fs::write(generated.join("logs/transcript_full.jsonl"), format!("{receipt}\n"))
+			.expect("the result receipt");
+		let shown = || {
+			let mut transcript = live();
+			apply(&mut transcript, &[workflow_call("completed")]);
+			transcript.amend(past_of(home.path(), SESSION, &(0..u64::MAX)).unwrap(), SESSION);
+			workflow_output(&transcript)
+		};
+		assert_eq!(shown(), "Preview");
+
+		let step = generated.join("steps/4");
+		fs::create_dir_all(&step).expect("the task's folder");
+		let path = step.join("output.txt");
+		let full = "Duration: 1s\nWorkflow \"Ask\" completed.\nOutput:\nThe full answer";
+		fs::write(&path, full).expect("the full result saved beside the step");
+		assert_eq!(shown(), "The full answer");
+		File::create(&path).unwrap().set_len(1 << 20).unwrap();
+		assert_eq!(shown(), "Preview", "oversized files fall back to the receipt");
+		#[cfg(unix)]
+		{
+			let elsewhere = home.path().join("other.txt");
+			fs::write(&elsewhere, full).unwrap();
+			fs::remove_file(&path).unwrap();
+			std::os::unix::fs::symlink(elsewhere, &path).unwrap();
+			assert_eq!(shown(), "Preview", "do not follow the step file outside the conversation");
+		}
+	}
+
+	#[test]
+	fn a_failed_workflow_reopens_with_its_log_and_traceback() {
+		use std::io::Write as _;
+
+		let (home, generated) = workflow_disk();
+		let receipt =
+			workflow_receipt("failed", "workflow execution failed\nTraceback:\nValueError: bad input");
+		let raw = [
+			json!({"type": "USER_INPUT", "step_index": 2, "content": "go"}),
+			json!({"type": "PLANNER_RESPONSE", "step_index": 3, "status": "DONE",
+				"created_at": "2026-01-01T00:00:00Z",
+				"tool_calls": [{"name": "run_workflow", "args": {"Description": "Ask", "Script": "print(4)"}}]}),
+			json!({"type": "GENERIC", "step_index": 4, "status": "RUNNING"}),
+			receipt,
+		];
+		let mut file = File::create(generated.join("logs/transcript_full.jsonl")).unwrap();
+		for step in raw {
+			writeln!(file, "{step}").expect("the recorded turn");
+		}
+		let end = file.stream_position().unwrap();
+		let tasks = generated.join("tasks");
+		fs::create_dir_all(&tasks).expect("the task's folder");
+		fs::write(
+			tasks.join("task-4.log"),
+			"- [phase] Warm up\n- [agent:self] Sum: error: no such model\n",
+		)
+		.expect("the last workflow snapshot");
+		let mut transcript = Transcript::new();
+		apply(&mut transcript, &[
+			json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "go"}}),
+			workflow_call("failed"),
+		]);
+		let past = past_of(home.path(), SESSION, &(0..end)).expect("the old turn");
+		transcript.restore(past, SESSION);
+		let nodes = render(&transcript);
+		let card = tool(&nodes, FLOW_CALL);
+		assert_eq!(all(card, "agent")[0].props()["task"], "no such model");
+		assert!(
+			all(card, "text").iter().any(|row| row
+				.props()
+				.get("spans")
+				.is_some_and(|spans| spans[0]["t"]
+					.as_str()
+					.is_some_and(|text| text.contains("ValueError: bad input"))))
+		);
+	}
+
+	#[test]
+	fn a_workflow_keeps_a_literal_system_message_end_in_its_output() {
+		let (home, generated) = workflow_disk();
+		let printed = "before\n</SYSTEM_MESSAGE>\nafter";
+		let receipt = workflow_receipt(
+			"finished",
+			&format!(
+				"Duration: 1s\nWorkflow \"Ask\" completed.\nOutput:\n{printed}\nLog: file:///ignored"
+			),
+		);
+		fs::write(generated.join("logs/transcript_full.jsonl"), format!("{receipt}\n"))
+			.expect("the result receipt");
+		let mut transcript = live();
+		apply(&mut transcript, &[workflow_call("completed")]);
+		transcript.amend(past_of(home.path(), SESSION, &(0..u64::MAX)).unwrap(), SESSION);
+		assert_eq!(workflow_output(&transcript), printed);
 	}
 
 	#[test]

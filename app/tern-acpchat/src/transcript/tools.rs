@@ -4,27 +4,37 @@
 use super::*;
 
 impl Transcript {
-	/// Show a piece of the command log, including the final read after a
-	/// status-only completion. Once there is a result it takes precedence.
+	/// Show a task log update, including the final read after a status-only
+	/// completion. A result replaces the log unless it is a workflow failure.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	pub(crate) fn printed(&mut self, id: &str, text: &str) -> bool {
-		let show = self.tool(id).is_some_and(|tool| {
-			!tool.status.settled() || (tool.raw_output.is_none() && tool.content.is_empty())
-		});
-		if show {
-			use crate::agy::live::TAIL_BYTES;
+	pub(crate) fn printed(&mut self, id: &str, mut text: String) -> bool {
+		use crate::agy::live::TAIL_BYTES;
 
-			let text = &text[text.ceil_char_boundary(text.len().saturating_sub(TAIL_BYTES))..];
-			self.with_tool(id, |tool| {
-				let output = tool.live_output.get_or_insert_default();
-				let excess = (output.len() + text.len()).saturating_sub(TAIL_BYTES);
-				if excess > 0 {
-					drop(output.drain(..output.ceil_char_boundary(excess)));
-				}
-				output.push_str(text);
-			});
+		let Some(tool) = self
+			.tool(id)
+			.filter(|tool| !tool.status.settled() || tool.accepts_live_output())
+		else {
+			return false;
+		};
+		let first = text.ceil_char_boundary(text.len().saturating_sub(TAIL_BYTES));
+		if tool.name == "workflow" {
+			if tool.live_output.as_deref() == Some(&text[first..]) {
+				return false;
+			}
+			text.drain(..first);
+			self.with_tool(id, |tool| tool.live_output = Some(text));
+			return true;
 		}
-		show
+		let text = &text[first..];
+		self.with_tool(id, |tool| {
+			let output = tool.live_output.get_or_insert_default();
+			let excess = (output.len() + text.len()).saturating_sub(TAIL_BYTES);
+			if excess > 0 {
+				drop(output.drain(..output.ceil_char_boundary(excess)));
+			}
+			output.push_str(text);
+		});
+		true
 	}
 
 	/// Runs `f` on call `id`, bumping its entry's revision (and its
@@ -187,11 +197,11 @@ impl Transcript {
 					tool.took = Some(now.saturating_sub(tool.started));
 				}
 			}
-			if tool.status.settled() && (tool.raw_output.is_some() || !tool.content.is_empty()) {
-				tool.live_output = None;
-			}
 			merge_meta(tool, update.meta.as_ref());
 			tool.resolve();
+			if tool.status.settled() && !tool.accepts_live_output() {
+				tool.live_output = None;
+			}
 			if content_changed {
 				tool.images = upload(&tool.content, read_image(tool, live), blob);
 			}

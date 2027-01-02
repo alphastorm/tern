@@ -431,6 +431,55 @@ fn what_was_sent_since_the_replay_stays_where_it_is() {
 }
 
 #[test]
+fn a_reopened_workflow_shows_its_result() {
+	use crate::view::tools::testkit::{all, render, tool};
+
+	// The replay reports the call as completed but supplies no result.
+	let mut t = replay([
+		asked("go"),
+		json!({"sessionUpdate": "tool_call", "toolCallId": "flow", "name": "run_workflow",
+			"title": "Run run_workflow", "kind": "other", "status": "completed",
+			"rawInput": {"Description": "Ask", "Script": "print(4)"}}),
+		replied(4, "It is 4."),
+	]);
+	let done = format!(
+		"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-01T00:01:00Z sender={CHAT}/task-2 \
+		 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{CHAT}/task-2\" finished with \
+		 result:\nDuration: 2s\nWorkflow \"Ask\" completed.\nLogs:\n- [phase] Warm up\n- \
+		 [agent:self] Sum: done (b32887d8-934c-496f-a9f8-8c7ce370c3f6): \"4\"\nOutput:\nCommand \
+		 exited with code 7.\n</SYSTEM_MESSAGE>"
+	);
+	t.restore(
+		past(
+			vec![
+				at(0, Kind::Prompt),
+				at(1, Kind::Reply),
+				called(2, "flow"),
+				at(3, Kind::Other),
+				at(4, Kind::Reply),
+			],
+			json!([
+				wrote(0, "go"),
+				planned(1, "", "", json!([{"name": "run_workflow",
+					"args": {"Description": "Ask", "Script": "print(4)"}}])),
+				returned(2, "RUNNING", "Tool is running as a background task"),
+				{"type": "SYSTEM_MESSAGE", "step_index": 3, "content": done},
+				planned(4, "", "It is 4.", json!([])),
+			]),
+		),
+		CHAT,
+	);
+	let flow = t.tool("flow").expect("the workflow");
+	assert_eq!((flow.status, flow.took), (ToolStatus::Done, Some(2_000)));
+	let nodes = render(&t);
+	let card = tool(&nodes, "flow");
+	let agents = all(card, "agent");
+	assert_eq!(agents.len(), 1);
+	assert_eq!(agents[0].props()["task"], "4");
+	assert_eq!(all(card, "code")[0].props()["text"], "Command exited with code 7.");
+}
+
+#[test]
 fn a_reopened_chat_tells_stopped_and_background_work_apart() {
 	let mut t = replay([
 		asked("go"),

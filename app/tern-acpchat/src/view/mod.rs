@@ -531,9 +531,10 @@ mod tests {
 			 content={text}\n</SYSTEM_MESSAGE>"
 		);
 		Step::SystemMessage {
-			step_index: Some(index),
-			content:    Some(content),
-			call:       call.map(str::to_owned),
+			step_index:    Some(index),
+			content:       Some(content),
+			call:          call.map(str::to_owned),
+			workflow_file: None,
 		}
 	}
 

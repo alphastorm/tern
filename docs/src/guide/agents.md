@@ -128,6 +128,13 @@ composer the newest line. Antigravity sends the output only when the command
 ends, so Tern follows the log it writes once a command has gone to the
 background, in most cases after ten seconds.
 
+When Antigravity runs a workflow, its card shows the phases, the agents and
+their answers, and what the script notes and prints. The line above the
+composer shows the current phase and how many agents have finished. If the
+workflow fails, the card keeps its progress alongside the error. Its result
+stays visible when you reopen the chat. Expand the card to see which file
+ran if the workflow used a script file.
+
 In **Antigravity** chats, type `/btw` and a question to ask it on the side,
 even while a turn runs. A copy of the session answers in a note where you
 asked, with the chat's model and settings; the chat itself never sees the

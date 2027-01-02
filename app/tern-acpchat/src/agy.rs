@@ -29,7 +29,7 @@ pub(crate) mod quota;
 mod steps;
 use steps::Progress;
 pub use steps::{Checkpoint, Step};
-pub(crate) use steps::{clock, error_text, result, set_result, settle, task_result};
+pub(crate) use steps::{clock, error_text, result, set_result, settle};
 
 /// How many bytes of text go into a prompt that passes earlier messages along.
 /// Antigravity (1.5.32 to 1.6.4) cuts one after 190 KB, and what the user just
@@ -322,6 +322,7 @@ impl Store {
 							.collect();
 					}
 				}
+				steps::load_workflow_files(root, &watch.session, &mut steps);
 				link_deliveries(root, parent, &watch.session, &mut steps);
 				// Idle or killed only says that the child stopped; its log, once
 				// read to the end, says whether it finished first. Settling on a
@@ -465,7 +466,7 @@ fn replayed_pictures<T>(
 	Ok(found)
 }
 
-fn uuid(id: &str) -> bool {
+pub(crate) fn uuid(id: &str) -> bool {
 	id.len() == 36
 		&& id.bytes().enumerate().all(|(i, b)| match i {
 			8 | 13 | 18 | 23 => b == b'-',

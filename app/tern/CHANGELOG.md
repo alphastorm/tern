@@ -18,6 +18,7 @@ versions (`src/changelog.rs`).
 #### omp & agent chats
 
 - Antigravity chats show a running command's recent output after a few seconds, with the newest line above the composer
+- Antigravity workflows show their phases, agents, answers, and output in a card, with live progress above the composer
 
 ### Changed
 

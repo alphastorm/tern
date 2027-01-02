@@ -17781,6 +17781,63 @@ fn a_press_closes_a_hovercard_until_the_pointer_comes_back() {
 }
 
 #[test]
+fn a_workflow_agent_answer_wraps_below_its_name_on_a_phone() {
+	let mut pane = Pane::new();
+	pane.phone = true;
+	pane.app.ui.set_viewport(390.0, 844.0, 1.0);
+	pane.main(&[json!({"id": "workflow", "k": "tool", "p": {
+		"name": "workflow", "role": "omp.tool.workflow", "title": "Workflow",
+		"collapsed": false, "frame": "card"
+	}, "c": [{"id": "agent", "k": "agent", "p": {
+		"role": "omp.tool.workflow.agent", "name": "Reviewer", "status": "done",
+		"task": "This is the first line.\nThis is the second line, with room to wrap inside the narrow card."
+	}}]})]);
+	let name = all(&pane, ".sf-agent-name")[0];
+	let answer = all(&pane, ".sf-agent-task")[0];
+	let name = pane.app.ui.rect(name).raw();
+	let answer = pane.app.ui.rect(answer).raw();
+	assert!(answer.y >= name.y + name.h, "the answer starts below its author");
+	assert!(answer.h >= 2.0 * name.h, "the answer takes more than one line");
+}
+
+#[test]
+fn a_phone_workflow_agent_cannot_open_the_same_named_subagent() {
+	let mut pane = Pane::new();
+	pane.phone = true;
+	pane.app.ui.set_viewport(390.0, 844.0, 1.0);
+	pane.frame(json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+		{"id": "comp", "k": "col", "p": {"role": "omp.editor"}, "c": [
+			{"id": "ed", "k": "editor", "p": {"text": ""}},
+		]},
+	]}]]));
+	pane.main(&[
+		json!({"id": "openable", "k": "agent", "p": {"name": "Reviewer", "status": "done"}}),
+		json!({"id": "report", "k": "agent", "p": {"role": "omp.tool.workflow.agent",
+			"name": "Reviewer", "status": "done", "task": "An answer"}}),
+	]);
+	let open = pane.el("openable").unwrap();
+	let report = pane.el("report").unwrap();
+	let row = |pane: &Pane, el| pane.app.ui.children(el)[0];
+	let report = row(&pane, report);
+	let open = row(&pane, open);
+	let touch = |pane: &mut Pane, row| {
+		let at = pane.app.ui.rect(row).raw().center();
+		pane.tap_at(at);
+		pane.sync();
+	};
+	pane.events();
+	touch(&mut pane, open);
+	assert!(pane.events().iter().any(|event| {
+		event["act"]
+			.as_str()
+			.is_some_and(|act| act.starts_with("focus:"))
+	}));
+	touch(&mut pane, report);
+	assert!(pane.events().is_empty());
+	assert!(!pane.app.ui.has_class(report, "ag-enter"));
+}
+
+#[test]
 fn an_agent_brief_card_opens_over_its_row_and_lets_the_pointer_through_to_the_next_row() {
 	let mut pane = Pane::new();
 	let agent = |id: &str, brief: &str, collapsed: bool| {

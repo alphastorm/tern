@@ -4,7 +4,11 @@
 //! instructions to load local files. The readers only take a picture from the
 //! conversation's own folder.
 
-use std::path::PathBuf;
+use std::{
+	fs::File,
+	io::Read as _,
+	path::{Path, PathBuf},
+};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{
@@ -14,7 +18,7 @@ use serde::{
 use serde_json::{Map, Value, json};
 use stencil_acp::acp;
 
-use super::{Picture, history::PromptPicture};
+use super::{Picture, directory, history::PromptPicture};
 use crate::{
 	model::{Block, Entry, Tone, Tool, ToolStatus, Turn, TurnStatus},
 	transcript::{LOOKED_AT_IMAGE, Transcript},
@@ -67,12 +71,15 @@ pub enum Step {
 		error:   Option<Value>,
 	},
 	SystemMessage {
-		step_index: Option<u64>,
-		content:    Option<String>,
+		step_index:    Option<u64>,
+		content:       Option<String>,
 		/// The sending call, filled only by the observer from the delivery
 		/// receipt.
 		#[serde(skip)]
-		call:       Option<String>,
+		call:          Option<String>,
+		/// The full result of a truncated workflow or the log of a failed one.
+		#[serde(skip)]
+		workflow_file: Option<String>,
 	},
 	#[serde(other)]
 	Ignored,
@@ -89,6 +96,16 @@ impl Step {
 			Self::SystemMessage { step_index, .. } => *step_index,
 			Self::ErrorMessage { .. } | Self::Ignored => None,
 		}
+	}
+
+	/// A task result may be logged after the step where the task ran.
+	pub(crate) fn task_result(&self, session: &str) -> Option<TaskResult<'_>> {
+		let Self::SystemMessage { content: Some(text), workflow_file, .. } = self else {
+			return None;
+		};
+		let mut task = task_result(text, session)?;
+		task.saved = workflow_file.as_deref();
+		Some(task)
 	}
 
 	/// The files this reply reads: the step index of each result, which follow
@@ -323,7 +340,7 @@ pub(crate) fn set_result(tool: &mut Tool, text: &str, error: Option<String>, exi
 		.filter(|text| !text.is_empty())
 		.map(|text| acp::ContentBlock::Text(acp::TextContent::new(text)).into())
 		.collect();
-	if tool.raw_output.is_some() || !tool.content.is_empty() {
+	if !tool.accepts_live_output() {
 		tool.live_output = None;
 	}
 }
@@ -393,10 +410,11 @@ pub(crate) fn error_text(error: Option<Value>) -> Option<String> {
 	}
 }
 
-/// How a background command ended.
+/// How a background task ended.
 pub(crate) struct TaskResult<'a> {
-	/// The step index of the command.
+	/// The step index of the task.
 	pub(crate) index: u64,
+	tool:             Option<&'static str>,
 	status:           ToolStatus,
 	exit:             Option<i64>,
 	/// How long it ran; agy doesn't say for a cancelled one.
@@ -404,24 +422,55 @@ pub(crate) struct TaskResult<'a> {
 	/// When agy told the child.
 	at:               Option<u64>,
 	output:           &'a str,
+	truncated:        bool,
+	saved:            Option<&'a str>,
 }
 
 impl TaskResult<'_> {
-	/// Finishes `tool`, the command, if it still runs.
+	pub(crate) fn is_workflow(&self) -> bool {
+		self.tool == Some("workflow")
+	}
+
+	/// Finishes a running task, or a workflow replayed without its result.
 	pub(crate) fn finish(self, tool: &mut Tool) {
-		if tool.name == "bash" && tool.status == ToolStatus::Running {
+		let running = tool.status == ToolStatus::Running;
+		let missing = tool.raw_output.is_none() && tool.content.is_empty();
+		if self.tool.is_none_or(|name| name == tool.name)
+			&& match tool.name.as_str() {
+				"bash" => running,
+				"workflow" => {
+					running
+						|| missing
+						|| self.status == ToolStatus::Error
+						|| (self.truncated && self.saved.is_some())
+				},
+				_ => false,
+			} {
 			tool.status = self.status;
 			tool.took = self
 				.took
 				.or_else(|| Some(self.at?.saturating_sub(tool.started)));
-			set_result(tool, self.output, None, self.exit);
+			let output = if self.truncated {
+				self.saved.unwrap_or(self.output)
+			} else {
+				self.output
+			};
+			if tool.name == "workflow" {
+				tool.raw_output = None;
+			}
+			set_result(tool, output, None, self.exit);
+			if self.status == ToolStatus::Error
+				&& let Some(log) = self.saved.filter(|_| !self.truncated)
+			{
+				tool.live_output = Some(log.to_owned());
+			}
 		}
 	}
 }
 
-/// A background command's GENERIC record never changes from RUNNING.
+/// A background task's GENERIC record never changes from RUNNING.
 /// Only its own task sender can finish it; ordinary messages stay private.
-pub(crate) fn task_result<'a>(content: &'a str, child: &str) -> Option<TaskResult<'a>> {
+fn task_result<'a>(content: &'a str, child: &str) -> Option<TaskResult<'a>> {
 	let message = content
 		.lines()
 		.find(|line| line.starts_with("[Message] "))?;
@@ -441,15 +490,42 @@ pub(crate) fn task_result<'a>(content: &'a str, child: &str) -> Option<TaskResul
 	let (_, body) = content.split_once(" content=Task id \"")?;
 	let result = body.strip_prefix(sender)?.strip_prefix("\" ")?;
 	let (outcome, output) = result.split_once(" with result:")?;
-	let output = output.split("</SYSTEM_MESSAGE>").next()?.trim();
+	let output = output.trim_end();
+	let output = output
+		.strip_suffix("\n</SYSTEM_MESSAGE>")
+		.unwrap_or(output)
+		.trim();
 	// The last line points the model to the task's log.
 	let output = match output.rsplit_once('\n') {
 		Some((output, last)) if last.starts_with("Log: file://") => output,
 		_ => output,
 	};
-	let fact = |label: &str| output.lines().find_map(|s| s.strip_prefix(label));
-	let (status, exit) = match outcome {
-		"was canceled" => (ToolStatus::Cancelled, None),
+	let preview = output
+		.strip_prefix("The tool's output was truncated due to being too long.")
+		.and_then(|text| {
+			text.split_once("\nHere is a preview with the middle of the output truncated:\n")
+		})
+		.map(|(_, preview)| preview);
+	let body = preview.unwrap_or(output);
+	let fact = |label: &str| {
+		body
+			.lines()
+			.take_while(|line| !matches!(*line, "Logs:" | "Output:"))
+			.find_map(|s| s.strip_prefix(label))
+	};
+	let summary = body
+		.lines()
+		.find(|line| !line.is_empty() && !line.starts_with("Duration: "));
+	let (tool, status, exit) = match outcome {
+		"was canceled" => (None, ToolStatus::Cancelled, None),
+		"finished"
+			if summary.is_some_and(|line| {
+				line.starts_with("Workflow \"") && line.ends_with("\" completed.")
+			}) =>
+		{
+			(Some("workflow"), ToolStatus::Done, None)
+		},
+		"failed" => (Some("workflow"), ToolStatus::Error, None),
 		"finished" => {
 			let code = fact("Command exited with code ")?.trim_end_matches('.');
 			let status = if code == "0" {
@@ -457,14 +533,55 @@ pub(crate) fn task_result<'a>(content: &'a str, child: &str) -> Option<TaskResul
 			} else {
 				ToolStatus::Error
 			};
-			(status, code.parse().ok())
+			(Some("bash"), status, code.parse().ok())
 		},
 		_ => return None,
 	};
 	let took = fact("Duration: ")
 		.and_then(|s| s.parse::<SignedDuration>().ok())
 		.and_then(|d| u64::try_from(d.as_millis()).ok());
-	Some(TaskResult { index, status, exit, took, at, output })
+	let truncated = tool == Some("workflow") && preview.is_some();
+	let output = if truncated { body } else { output };
+	Some(TaskResult { index, tool, status, exit, took, at, output, truncated, saved: None })
+}
+
+/// Only read files of this conversation and step, never a path from a receipt.
+pub(super) fn load_workflow_files(root: &Path, session: &str, steps: &mut [Step]) {
+	for step in steps {
+		let Step::SystemMessage { content: Some(text), workflow_file, .. } = step else {
+			continue;
+		};
+		let Some(task) = task_result(text, session).filter(TaskResult::is_workflow) else {
+			continue;
+		};
+		let index = task.index.to_string();
+		let path = if task.truncated {
+			directory(root.to_owned(), &["brain", session, ".system_generated", "steps", &index])
+				.map(|dir| dir.join("output.txt"))
+		} else if task.status == ToolStatus::Error {
+			directory(root.to_owned(), &["brain", session, ".system_generated", "tasks"])
+				.map(|dir| dir.join(format!("task-{index}.log")))
+		} else {
+			continue;
+		};
+		*workflow_file = path.ok().and_then(|path| workflow_file_text(&path));
+	}
+}
+
+const WORKFLOW_FILE_BYTES: u64 = 256 * 1024;
+
+fn workflow_file_text(path: &Path) -> Option<String> {
+	let meta = path.symlink_metadata().ok()?;
+	if !meta.is_file() || meta.len() > WORKFLOW_FILE_BYTES {
+		return None;
+	}
+	let mut text = String::new();
+	let read = File::open(path)
+		.ok()?
+		.take(WORKFLOW_FILE_BYTES + 1)
+		.read_to_string(&mut text)
+		.ok()?;
+	(read as u64 <= WORKFLOW_FILE_BYTES && !text.trim().is_empty()).then_some(text)
 }
 
 impl Transcript {
@@ -533,15 +650,12 @@ impl Transcript {
 					self.notice(Tone::Error, text);
 				}
 			},
-			Step::SystemMessage { content: Some(text), .. } => {
-				if let Some(result) = task_result(&text, child) {
+			Step::SystemMessage { .. } => {
+				if let Some(result) = step.task_result(child) {
 					self.with_tool(&format!("agy:{}", result.index), |tool| result.finish(tool));
 				}
 			},
-			Step::SystemMessage { content: None, .. }
-			| Step::UserInput { .. }
-			| Step::Checkpoint(_)
-			| Step::Ignored => {},
+			Step::UserInput { .. } | Step::Checkpoint(_) | Step::Ignored => {},
 		}
 	}
 
