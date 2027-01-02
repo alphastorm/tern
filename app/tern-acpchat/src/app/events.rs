@@ -163,6 +163,13 @@ impl App {
 				if effect == transcript::Effect::Config {
 					self.refresh_config_overlay();
 				}
+				if effect == transcript::Effect::Usage
+					&& self.agy()
+					&& let Some(home) = &self.home
+					&& let Some(tokens) = crate::agy::compacts_at(home, &note.session_id.0)
+				{
+					self.transcript.session.compacts_at = Some(tokens);
+				}
 				if let Some(id) = agy_call
 					&& let Some(call) = self.transcript.agy_launch(&id.0)
 				{

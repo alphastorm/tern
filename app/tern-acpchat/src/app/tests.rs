@@ -1322,7 +1322,13 @@ impl Chat {
 			model:       "Model",
 			effort:      self.app.active_effort(),
 			mode:        None,
-			context:     None,
+			context:     self
+				.app
+				.transcript
+				.session
+				.usage
+				.as_ref()
+				.map(|u| (u.used, u.size)),
 			cost:        None,
 			ghost:       "",
 			folded:      false,
@@ -1337,6 +1343,21 @@ impl Chat {
 			collect_facts(&node, &mut facts);
 		}
 		facts
+	}
+
+	/// The context line: its marks, its levels and its tooltip.
+	fn context_line(&self) -> [Value; 3] {
+		fn find(nodes: &[Node<Msg>]) -> Option<[Value; 3]> {
+			nodes.iter().find_map(|node| {
+				let props = node.props();
+				if props.get("role").and_then(Value::as_str) == Some("omp.composer.context") {
+					let prop = |name| props.get(name).cloned().unwrap_or_default();
+					return Some(["marks", "thresholds", "title"].map(prop));
+				}
+				find(node.child_nodes())
+			})
+		}
+		find(&self.dock()).expect("a context line")
 	}
 
 	/// The level the composer's thinking ring draws, and its tooltip.
@@ -2930,6 +2951,39 @@ fn an_agent_keeps_its_own_clear() {
 	assert!(matches!(own[..], [own] if own.about == "The agent's own"));
 	chat.submit("/clear", Delivery::Interrupt);
 	assert_eq!(chat.prompted(1), ["/clear"]);
+}
+
+#[test]
+fn the_context_line_marks_where_antigravity_compacts() {
+	use crate::agy::limit::tests::{SESSION, request};
+
+	let home = tempfile::tempdir().expect("home");
+	let usage = |size: u64| json!({"sessionUpdate": "usage_update", "used": 300_000, "size": size});
+	let plain = [Value::Null, json!({"warn": 0.6, "bad": 0.85})];
+	let open = |mut chat: Chat| {
+		chat.app.home = Some(home.path().to_owned());
+		chat.app.session.id = Some(acp::SessionId::new(SESSION));
+		chat.update_in(SESSION, usage(1_000_000));
+		chat
+	};
+	let mut chat = open(Chat::agy());
+	assert_eq!(chat.context_line()[..2], plain, "before its first request");
+
+	request(home.path(), 500_000);
+	chat.update_in(SESSION, usage(1_000_000));
+	let [marks, levels, title] = chat.context_line();
+	let mark = stencil_i18n::tr!("view_dock.compacts_at", percent = 50, total = "500K");
+	assert_eq!(marks, json!([{"at": 0.5, "icon": "context.compaction", "title": mark}]));
+	assert_eq!(levels, json!({"warn": 0.3, "bad": 0.425}), "short of room before the mark");
+	assert!(title.as_str().is_some_and(|title| title.ends_with(&mark)), "{title}");
+
+	// A model whose whole window is smaller than that.
+	chat.update_in(SESSION, usage(400_000));
+	assert_eq!(chat.context_line()[..2], plain);
+
+	let mut other = Chat::with(json!({"protocolVersion": 1}));
+	other.app.launch.agent.id = "claude".to_owned();
+	assert_eq!(open(other).context_line()[..2], plain, "another agent's chat");
 }
 
 /// A plan quota snapshot with the 5-hour and weekly windows used at
