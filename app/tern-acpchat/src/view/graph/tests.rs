@@ -342,11 +342,14 @@ fn a_chart_follows_its_table_and_keeps_the_rest() {
 }
 
 #[test]
-fn one_closing_line_after_a_table_leaves_it_its_chart() {
-	let text = format!("{TABLE}\nThat is all.");
+fn a_finished_reply_charts_the_table_before_its_unterminated_closing_line() {
+	let closing = "The cheapest model is a.";
+	let text = format!("{TABLE}\n{closing}");
+	assert_eq!(with_charts(&text, true, false), text);
 	let out = with_charts(&text, false, false);
 	assert_eq!(drawings(&out).len(), 1);
-	assert!(out.ends_with("\n```\n\nThat is all."), "{out}");
+	assert!(out.starts_with(&format!("{TABLE}\n```svg\n")));
+	assert!(out.ends_with(&format!("\n```\n\n{closing}")));
 }
 
 #[test]

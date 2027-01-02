@@ -30,7 +30,7 @@ pub fn with_charts(text: &str, live: bool, narrow: bool) -> Cow<'_, str> {
 	let mut out = String::new();
 	let mut copied = 0;
 	let chunks = options.chunk_iter(text);
-	// The last line of a finished text is whole, without a line end too.
+	// A finished reply's last line is complete even without a newline.
 	let mut chunks = if live { chunks } else { chunks.eager() }.peekable();
 	while let Some(chunk) = chunks.next() {
 		let next = chunks.peek().map(|next| &text[next.clone()]);
