@@ -3551,6 +3551,8 @@ fn replay_of_a_different_session_does_not_reopen_a_matching_tray_card() {
 
 #[test]
 fn the_agents_roster_uses_the_pane_width_when_opening_and_resizing() {
+	use crate::{agy, model::ToolStatus};
+
 	let mut chat = Chat::agy();
 	let t = &mut chat.app.transcript;
 	t.submit("go", 0, 1_000);
@@ -3560,6 +3562,7 @@ fn the_agents_roster_uses_the_pane_width_when_opening_and_resizing() {
 			"rawInput":{"Role":"Review", "Prompt":"Check the parser"}});
 		t.apply(serde_json::from_value(launch).unwrap(), 1_100, &mut |_, _| None);
 	}
+	t.agy_launch("worker").expect("the agy launch announces the child");
 	let step = json!({"type":"PLANNER_RESPONSE", "step_index":1,
 		"created_at":"1970-01-01T00:00:01Z", "model":"fixture-model", "content":"Checked.",
 		"tool_calls":[{"name":"read_file", "args":{"Path":"parser.rs"}}]});
