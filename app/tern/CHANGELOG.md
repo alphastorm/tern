@@ -21,6 +21,12 @@ versions (`src/changelog.rs`).
 - More than three finished subagents share one card in the Agents tray of agent chats, as in omp chats
 - **Closer look at subagents**: click a card in the Agents tray of an agent chat for what the subagent runs on and its latest steps, as in omp chats; each card shows its current step with the file and changed lines
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
