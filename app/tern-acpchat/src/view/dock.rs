@@ -53,6 +53,17 @@ pub enum Delivery {
 	FollowUp,
 }
 
+/// The host's ref for the card of all finished subagents.
+pub const FINISHED_REF: &str = "done";
+
+/// The closer look stays on a child even if its title changes.
+pub enum Look {
+	/// An individual card, by launch call id.
+	Child(String),
+	/// The card of all finished subagents.
+	Finished,
+}
+
 /// What a dock node asks of the app.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -130,7 +141,7 @@ pub struct Dock<'a> {
 	/// The host can display a live tray above the composer.
 	pub tray:        bool,
 	/// The tray's card the user looks closer at.
-	pub look:        Option<&'a str>,
+	pub look:        Option<&'a Look>,
 	/// The read-only child being viewed, if any.
 	pub child:       Option<Observed<'a>>,
 	/// Wall-clock time for the tray's elapsed clocks.

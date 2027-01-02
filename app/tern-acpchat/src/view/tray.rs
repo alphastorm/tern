@@ -9,7 +9,11 @@ use stencil_acp::ext::legacy;
 use stencil_markdown::{self as markdown, Block};
 use tern_sdk::ui::{self, Actions, ButtonSize, Node};
 
-use super::{compact, dock::Action, duration, tools};
+use super::{
+	compact,
+	dock::{Action, FINISHED_REF as DONE, Look},
+	duration, tools,
+};
 use crate::{
 	agy,
 	model::{Tool, ToolStatus},
@@ -21,8 +25,6 @@ use crate::{
 const FINISHED_CARDS: usize = 3;
 /// The closer look's role.
 const PEEK: &str = "omp.tray.peek";
-/// What the host calls that one.
-const DONE: &str = "done";
 /// How many calls a closer look lists, and how many finished subagents.
 const LATEST: usize = 5;
 /// A running call's clock shows from this age on (ms), as omp's.
@@ -38,7 +40,7 @@ pub(super) struct Chat<'a> {
 	/// The size of that one's context.
 	pub window: Option<u64>,
 	/// The card the user looks closer at.
-	pub look:   Option<&'a str>,
+	pub look:   Option<&'a Look>,
 }
 
 /// The host owns selection and folds the finished tray down to dots.
@@ -61,13 +63,15 @@ pub(super) fn node(transcript: &Transcript, chat: Chat<'_>, now: u64) -> Node<Ms
 	let done = (!finished.is_empty()).then(|| done_card(&finished));
 	// A card that is gone, or went into the one of all finished, takes its
 	// closer look along.
-	let look = chat.look.and_then(|name| {
-		if name == DONE && done.is_some() {
-			return Some((DONE, done_look(&finished, chat)));
-		}
-		let agent = agents.iter().chain(&stopped).find(|a| a.name == name)?;
-		Some((agent.name, look(*agent, chat, now)))
-	});
+	let look = match chat.look {
+		Some(Look::Finished) if done.is_some() => Some((DONE, done_look(&finished, chat))),
+		Some(Look::Child(id)) => agents
+			.iter()
+			.chain(&stopped)
+			.find(|a| a.tool.id == *id)
+			.map(|a| (a.name, look(*a, chat, now))),
+		_ => None,
+	};
 	let card = |a| card(a, chat, now);
 	let mut tray = ui::col()
 		.key("tray")
@@ -825,11 +829,16 @@ mod tests {
 			parts.join(" | ")
 		}
 		let models = models();
+		let look = if name == DONE {
+			Look::Finished
+		} else {
+			Look::Child(t.observed().find(|a| a.name == name)?.tool.id.clone())
+		};
 		let chat = Chat {
 			models: &models,
 			model:  "gemini-4-neon-high",
 			window: Some(1_048_576),
-			look:   Some(name),
+			look:   Some(&look),
 		};
 		let tray = node(t, chat, 20_000);
 		assert_eq!(
@@ -909,8 +918,11 @@ mod tests {
 		let update = json!({"sessionUpdate": "subagent_update", "sessionId": "peek",
 			"description": "Check it", "state": {"state": "running"}});
 		t.apply(serde_json::from_value(update).unwrap(), 1_000, &mut |_, _| None);
-		let chat = Chat { models: &[], model: "", window: None, look: Some("peek") };
-		Doc::from_view(View::new().dock([node(&t, chat, 2_000)]))
+		let look = Look::Child("peek".into());
+		let chat = Chat { models: &[], model: "", window: None, look: Some(&look) };
+		let tray = node(&t, chat, 2_000);
+		assert_eq!(tray.props()["peek"], "peek");
+		Doc::from_view(View::new().dock([tray]))
 			.expect("the ACP child and its closer look fit in the same frame");
 
 		use ToolStatus::{Done, Running};
@@ -923,7 +935,7 @@ mod tests {
 			("d", Done, 2_000),
 			("e", Done, 1_000),
 		]);
-		let chat = Chat { look: Some(DONE), ..chat };
+		let chat = Chat { look: Some(&Look::Finished), ..chat };
 		let tray = node(&t, chat, 9_000);
 		assert_eq!(tray.props()["peek"], DONE);
 		Doc::from_view(View::new().dock([tray]))

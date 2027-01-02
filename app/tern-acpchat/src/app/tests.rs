@@ -1114,16 +1114,39 @@ impl Chat {
 	fn act(&mut self, id: &str, act: &str, value: Value) {
 		self.app.render(&mut self.ui);
 		let event = json!({"ev": "action", "sf": SURFACE, "id": id, "act": act, "value": value});
+		let input = self.event_from_tern(event);
+		assert!(matches!(input, tern_sdk::Input::Msg(..)), "nothing on {id} takes {act}");
+		self.app.input(&mut self.ui, input);
+	}
+
+	fn event_from_tern(&mut self, event: Value) -> tern_sdk::Input<Msg> {
 		let bytes = format!("\x1b_tsp;e;{event}\x1b\\").into_bytes();
 		self.input.send(bytes).expect("the terminal");
-		let input = self
+		self
 			.ui
 			.tern
 			.next(Some(Duration::ZERO))
 			.expect("reading the terminal")
-			.expect("the action");
-		assert!(matches!(input, tern_sdk::Input::Msg(..)), "nothing on {id} takes {act}");
-		self.app.input(&mut self.ui, input);
+			.expect("the event")
+	}
+
+	fn tray_child(&mut self, session: &str, id: &str, title: &str, state: &str) {
+		self.update_in(
+			session,
+			json!({
+				"sessionUpdate": "subagent_update", "sessionId": id, "title": title,
+				"description": "Check it", "state": {"state": state},
+			}),
+		);
+	}
+
+	fn tray_look_is_open(&mut self) -> bool {
+		self.app.render(&mut self.ui);
+		matches!(
+			self.event_from_tern(json!({"ev": "action", "sf": SURFACE,
+				"id": "dock.tray.peek.head.close", "act": "click"})),
+			tern_sdk::Input::Msg(..)
+		)
 	}
 
 	/// The user picks `dir` from the composer bar's folder chip.
@@ -3476,4 +3499,52 @@ fn the_command_list_shows_each_commands_own_icon() {
 	assert_ne!(new, "slash");
 	assert_ne!(rewind, "slash");
 	assert_ne!(new, rewind);
+}
+
+#[test]
+fn a_tray_look_stays_closed_when_its_folded_child_runs_again() {
+	let mut chat = Chat::agy();
+	chat.event_from_tern(json!({"ev": "features", "features": ["tray"]}));
+	for id in ["a", "b", "c"] {
+		chat.tray_child("s1", id, id, "idle");
+	}
+	chat.tray_child("s1", "d", "Review", "running");
+	chat.act("dock.tray", "tray.peek", json!("Review"));
+	assert!(chat.tray_look_is_open());
+
+	chat.tray_child("s1", "d", "Review", "idle");
+	assert!(!chat.tray_look_is_open(), "the fourth finished child joins the aggregate");
+	chat.tray_child("s1", "d", "Review", "running");
+	assert!(!chat.tray_look_is_open(), "its card returns but its look was dismissed");
+	chat.act("dock.tray", "tray.peek", json!("Review"));
+	assert!(chat.tray_look_is_open(), "the returning card can be opened again");
+}
+
+#[test]
+fn a_tray_look_does_not_follow_a_title_to_another_child() {
+	let mut chat = Chat::agy();
+	chat.event_from_tern(json!({"ev": "features", "features": ["tray"]}));
+	chat.tray_child("s1", "a", "Review", "running");
+	chat.act("dock.tray", "tray.peek", json!("Review"));
+	chat.tray_child("s1", "a", "Parser", "running");
+	chat.tray_child("s1", "b", "Review", "running");
+	chat.act("dock.tray.peek.head.open", "click", Value::Null);
+	assert_eq!(chat.app.screen.child.as_ref().map(|(id, _)| id.as_str()), Some("a"));
+}
+
+#[test]
+fn replay_of_a_different_session_does_not_reopen_a_matching_tray_card() {
+	let mut chat =
+		Chat::with(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+	chat.event_from_tern(json!({"ev": "features", "features": ["tray"]}));
+	chat.tray_child("s1", "a", "Review", "running");
+	chat.act("dock.tray", "tray.peek", json!("Review"));
+	assert!(chat.tray_look_is_open());
+
+	chat.app.reopen(acp::SessionId::new("s2"));
+	chat.tray_child("s2", "a", "Review", "running");
+	chat.reply(|p| matches!(p, Pending::Load(_)), Ok(json!({})));
+	assert!(!chat.tray_look_is_open(), "the replayed card belongs to a different session");
+	chat.act("dock.tray", "tray.peek", json!("Review"));
+	assert!(chat.tray_look_is_open());
 }

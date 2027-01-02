@@ -202,7 +202,7 @@ impl App {
 				transcript: &self.transcript,
 				limits: self.limits(),
 				tray: ui.tern.caps().has_feature("tray"),
-				look: self.screen.look.as_deref(),
+				look: self.screen.look.as_ref(),
 				child,
 				now,
 				model,
@@ -217,6 +217,11 @@ impl App {
 			},
 			self.overlays.dialog(DIALOG_ID),
 		);
+		// A card that folded into the aggregate must not reopen its look
+		// when it runs again.
+		if self.screen.look.is_some() && !dock.iter().any(|n| n.props().contains_key("peek")) {
+			self.screen.look = None;
+		}
 		let mut layer = self.overlays.nodes();
 		if !modal && let Some(node) = self.draft.completion.node(INPUT_ID) {
 			layer.push(node);

@@ -48,7 +48,10 @@ use crate::{
 	paste::Paste,
 	sessions::Index,
 	transcript::{Limits, Transcript},
-	view::{self, Main, dock::Queued},
+	view::{
+		self, Main,
+		dock::{Look, Queued},
+	},
 };
 
 mod agent;
@@ -469,8 +472,8 @@ struct Screen {
 	main:   Main,
 	/// Launch call and a separate node cache while reading its transcript.
 	child:  Option<(String, Main)>,
-	/// The name of the tray's card that the user looks closer at.
-	look:   Option<String>,
+	/// The tray card the user looks closer at.
+	look:   Option<Look>,
 	/// The welcome logo's bytes and blob id.
 	logo:   Option<(Vec<u8>, String)>,
 	/// The pane is as narrow as on a phone.
