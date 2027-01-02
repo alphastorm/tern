@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - The copy of an Antigravity chat that each `/btw` asks is deleted once it has answered (Antigravity 1.6.7 or newer)
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
