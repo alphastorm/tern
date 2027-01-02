@@ -122,6 +122,76 @@ fn a_cell_counts_by_its_first_number_and_shows_its_own_text() {
 }
 
 #[test]
+fn a_lone_nearly_flat_count_gets_no_bars() {
+	for cells in [
+		["3,179 passed, 14 skipped", "3,192 passed, 14 skipped", "3,184 passed, 8 skipped"],
+		["6/6 PASS", "6/6 PASS", "5/6 PASS"],
+	] {
+		let [a, b, c] = cells;
+		let table =
+			format!("| Run | Tests |\n|-|-|\n| alpha | {a} |\n| beta | {b} |\n| gamma | {c} |");
+		assert!(drawings(&with_charts(&table, false)).is_empty(), "{cells:?}");
+		let trend = table
+			.replace("alpha", "Mon")
+			.replace("beta", "Tue")
+			.replace("gamma", "Wed");
+		assert!(planned(&trend).expect("a trend").ordered);
+	}
+	assert!(planned("| Run | Tests |\n|-|-|\n| a | 1/6 |\n| b | 6/6 |\n| c | 5/6 |").is_some());
+}
+
+#[test]
+fn pr_columns_plot_measurements_but_not_pull_request_numbers() {
+	let table = |[a, b, c]: [&str; 3]| {
+		format!("| Model | All PR |\n|-|-|\n| a | {a} |\n| b | {b} |\n| c | {c} |")
+	};
+	let p = planned(&table(["0.38", "0.39", "0.41"])).expect("a PR score");
+	assert_eq!(values(&p, "All PR"), [Some(0.38), Some(0.39), Some(0.41)]);
+	for ids in [["12", "48", "57"], ["#12", "#48", "#57"], ["#12", "48", "57"]] {
+		assert!(planned(&table(ids)).is_none(), "{ids:?}");
+	}
+	let labels = "| PR | Latency |\n|-|-|\n| 12 | 3 ms |\n| 48 | 1 ms |\n| 57 | 4 ms |";
+	assert!(!planned(labels).expect("a chart by PR number").ordered);
+}
+
+#[test]
+fn a_second_range_or_long_remark_does_not_hide_the_first_number() {
+	let remark = "要確認 ".repeat(48);
+	let p = planned(&format!(
+		"| Run | Time | Score |\n|-|-|-|\n| a | 3.1 s + 4.5–5.6 s | 9.3 / 10 PASS — best of all in \
+		 this set |\n| b | 900 ms | 7.3 / 10 PASS — took more attempts than expected |\n| c | 4 s + \
+		 5.2–5.8 s | 6.1 / 10 PASS — {remark} |",
+	))
+	.expect("a chart with both columns");
+	assert_eq!(values(&p, "Time"), [Some(3.1), Some(0.9), Some(4.0)]);
+	assert_eq!(values(&p, "Score"), [Some(9.3), Some(7.3), Some(6.1)]);
+}
+
+#[test]
+fn power_limit_lines_keep_ranges_with_shared_units() {
+	let p = planned(
+		"| Limit | Power | Clock | Temp |\n|-|-|-|-|\n| 80 W | 72 W | 2240–2450 MHz | 62–64 °C |\n| \
+		 120 W | 113 W | 2570–2610 MHz | 71–74 °C |\n| 160 W | 156 W | 2745–2835 MHz | 77–79 °C |",
+	)
+	.expect("power over three limits");
+	assert!(p.ordered);
+	assert_eq!(values(&p, "Power"), [Some(72.0), Some(113.0), Some(156.0)]);
+	assert_eq!(values(&p, "Clock"), [Some(2240.0), Some(2570.0), Some(2745.0)]);
+	assert_eq!(values(&p, "Temp"), [Some(62.0), Some(71.0), Some(77.0)]);
+}
+
+#[test]
+fn repeated_categories_use_the_second_label_when_it_disambiguates() {
+	let table = "| Kind | Variant | Count |\n|-|-|-|\n| image | a | 2 |\n| image | b | 8 |\n| \
+	             video | a | 4 |";
+	let p = planned(table).expect("one category per pair");
+	assert_eq!(p.labels, ["image / a", "image / b", "video / a"]);
+	assert_eq!(values(&p, "Count"), [Some(2.0), Some(8.0), Some(4.0)]);
+	assert!(planned(&table.replace("image | b", "image | a")).is_none());
+	assert!(planned(&table.replace("| a |", "| 1 |").replace("| b |", "| 2 |")).is_none());
+}
+
+#[test]
 fn a_table_losing_most_of_its_numbers_gets_no_chart() {
 	let table = |b: &str| {
 		format!(

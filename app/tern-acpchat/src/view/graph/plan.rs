@@ -17,9 +17,8 @@ const MIN_ROWS: usize = 3;
 const MAX_BARS: usize = 24;
 /// The most points a line is drawn through.
 const MAX_POINTS: usize = 200;
-/// The widest cell, in terminal cells, read as a number with a remark; a
-/// wider one is prose.
-const MAX_REMARK: usize = 32;
+/// Maximum bytes examined for the leading quantity, not counting its remark.
+const MAX_QUANTITY: usize = 128;
 /// The widest cell shown with its note in parentheses.
 const MAX_NOTED: usize = 20;
 
@@ -100,7 +99,7 @@ impl Number {
 	/// `93 / 250 GiB`, and in a `range` also `1–2k`.
 	fn sharing(mut self, second: &Self, range: bool) -> Self {
 		let unit = &second.unit;
-		if !self.unit.text.is_empty() || unit.text.is_empty() || unit.is_word() {
+		if !self.unit.text.is_empty() || unit.text.is_empty() || !range && unit.is_word() {
 			return self;
 		}
 		let value = self.value * unit.scale;
@@ -148,7 +147,7 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 		.collect();
 	// A leading row number labels nothing.
 	let at = usize::from(headers.first().is_some_and(|h| is_ordinal(h)));
-	let axis = headers.get(at)?;
+	let mut axis = Cow::Borrowed(headers.get(at)?.as_str());
 	while grid
 		.pop_if(|row| row.get(at).is_some_and(|l| is_total(l)))
 		.is_some()
@@ -156,17 +155,32 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 	if grid.len() < MIN_ROWS {
 		return None;
 	}
-	let mut labels: Vec<String> = grid
-		.iter()
-		.map(|row| row.get(at).map_or("", |l| l.trim()).to_owned())
-		.collect();
-	let mut sorted: Vec<&str> = labels.iter().map(String::as_str).collect();
-	sorted.sort_unstable();
-	if is_blank(sorted[0]) || sorted.array_windows().any(|[a, b]| a == b) {
+	let mut labels: Vec<String> = grid.iter().map(|row| cell(row, at).to_owned()).collect();
+	if labels.iter().any(|l| is_blank(l)) {
 		return None;
 	}
-	let identifies = names_ids(axis);
-	let sequence = if identifies { None } else { sequence(&labels) };
+	let mut start = at + 1;
+	if !unique(&labels) {
+		for (label, row) in labels.iter_mut().zip(&grid) {
+			let detail = cell(row, start);
+			if is_blank(detail) || reading(detail).is_some() {
+				return None;
+			}
+			label.push_str(" / ");
+			label.push_str(detail);
+		}
+		if !unique(&labels) {
+			return None;
+		}
+		axis = Cow::Owned(format!("{axis} / {}", headers.get(start)?));
+		start += 1;
+	}
+	let identifies = names_ids(&axis) || is_pr(&axis) && labels.iter().all(|l| pr_number(l));
+	let sequence = if identifies || start > at + 1 {
+		None
+	} else {
+		sequence(&labels)
+	};
 	// Loose numbers in front are a measure without a label.
 	if sequence.is_none() && !identifies && labels.iter().all(|l| number(l).is_some()) {
 		return None;
@@ -180,7 +194,7 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 		return None;
 	}
 	// Rows of different things (`Metric | Value`) compare only by a unit.
-	let mixed = is_any(axis, &[
+	let mixed = is_any(&axis, &[
 		"metric",
 		"measure",
 		"stat",
@@ -195,7 +209,7 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 	]);
 	let mut lost = 0;
 	let mut found: Vec<(usize, Measure)> = Vec::new();
-	for (column, name) in headers.iter().enumerate().skip(at + 1) {
+	for (column, name) in headers.iter().enumerate().skip(start) {
 		match read(name, &grid, column) {
 			Column::Measure(m) if mixed && sequence.is_none() && m.kind.is_empty() => {},
 			Column::Measure(m) => found.push((column, m)),
@@ -205,7 +219,7 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 	}
 	let drawn = |found: &[(usize, Measure)], column| found.iter().any(|(c, _)| *c == column);
 	if sequence.is_none()
-		&& let Some((before, after)) = compared(&headers, at + 1)
+		&& let Some((before, after)) = compared(&headers, start)
 		&& !(drawn(&found, before) && drawn(&found, after))
 	{
 		let written = found
@@ -223,7 +237,10 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 		}
 	}
 	// What is left of a table that loses most of its numbers misleads.
-	if found.is_empty() || lost > found.len() {
+	if found.is_empty()
+		|| lost > found.len()
+		|| sequence.is_none() && matches!(found.as_slice(), [(_, m)] if nearly_flat_count(m))
+	{
 		return None;
 	}
 	let mut measures: Vec<Measure> = found.into_iter().map(|(_, m)| m).collect();
@@ -244,7 +261,35 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 			m.values.reverse();
 		}
 	}
-	Some(Plan { axis: axis.clone(), labels, ordered: sequence.is_some(), measures })
+	Some(Plan { axis: axis.into_owned(), labels, ordered: sequence.is_some(), measures })
+}
+
+/// Whether every row label is distinct.
+fn unique(labels: &[String]) -> bool {
+	let mut sorted: Vec<&str> = labels.iter().map(String::as_str).collect();
+	sorted.sort_unstable();
+	!sorted.array_windows().any(|[a, b]| a == b)
+}
+
+/// The trimmed cell at `column`, or empty when the row ends before it.
+fn cell<'a>(row: &'a [Cow<'_, str>], column: usize) -> &'a str {
+	row.get(column).map_or("", |cell| cell.trim())
+}
+
+/// Whether a bare count's bars differ by at most one sixth of their scale.
+fn nearly_flat_count(measure: &Measure) -> bool {
+	if !measure.kind.is_empty() {
+		return false;
+	}
+	let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+	for n in measure.numbers() {
+		if n.value.fract() != 0.0 {
+			return false;
+		}
+		low = low.min(n.value);
+		high = high.max(n.value);
+	}
+	high - low <= low.abs().max(high.abs()) / 6.0
 }
 
 /// Keeps the items of `rows` whose flag in `kept` is set.
@@ -265,7 +310,17 @@ enum Column {
 
 /// Reads column `column` of `grid`, headed `name`.
 fn read(name: &str, grid: &[Vec<Cow<'_, str>>], column: usize) -> Column {
-	if names_ids(name) || is_any(name, &["year", "step", "version"]) {
+	if names_ids(name)
+		|| is_any(name, &["year", "step", "version"])
+		|| is_pr(name) && {
+			let cells = || {
+				grid
+					.iter()
+					.map(|row| cell(row, column))
+					.filter(|c| !is_blank(c))
+			};
+			cells().all(pr_number) || cells().any(|c| c.starts_with('#') && pr_number(c))
+		} {
 		return Column::Other;
 	}
 	let (mut values, unread) = readings(name, grid, column);
@@ -295,7 +350,7 @@ fn readings(name: &str, grid: &[Vec<Cow<'_, str>>], column: usize) -> (Vec<Optio
 	let mut values: Vec<Option<Number>> = grid
 		.iter()
 		.map(|row| {
-			let cell = row.get(column).map_or("", |c| c.trim());
+			let cell = cell(row, column);
 			if is_blank(cell) {
 				return None;
 			}
@@ -392,10 +447,10 @@ fn changes(
 /// `9.3 / 10`, `7.5–8.0`, `9.4 (inverted)`.
 fn reading(cell: &str) -> Option<Number> {
 	let figure = without_note(cell);
-	let mut n = match number(figure) {
-		Some(n) => n,
-		None if figure.visible_width() > MAX_REMARK => return None,
-		None => remarked(figure)?,
+	let mut n = if figure.len() <= MAX_QUANTITY {
+		number(figure).or_else(|| remarked(figure))?
+	} else {
+		remarked(figure)?
 	};
 	let text = if cell.visible_width() <= MAX_NOTED {
 		cell
@@ -433,32 +488,59 @@ fn remarked(text: &str) -> Option<Number> {
 			_ => return Some(first),
 		},
 	};
-	let Some((second, tail)) = lead(rest.trim_start()) else {
+	let Some((mut second, tail)) = lead(rest.trim_start()) else {
 		// `5 – cold`.
 		return (range && spaced).then_some(first);
 	};
-	if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+	if matches!(mark, '+' | '±')
+		&& let Some(end) = tail.trim_start().strip_prefix(['-', '−', '–', '—'])
+		&& let Some((last, rest)) = lead(end.trim_start())
+		&& ends_quantity(rest)
+	{
+		// The second operand can itself be a range: `3.1 s + 4.5–5.6 s`.
+		second = range_start(second, &last)?;
+	} else if !ends_quantity(tail) {
 		return None;
 	}
-	let first = first.sharing(&second, range);
-	(!range || first.unit.kind == second.unit.kind && first.value < second.value).then_some(first)
+	if range {
+		range_start(first, &second)
+	} else {
+		Some(first.sharing(&second, false))
+	}
+}
+
+/// The normalized start of an ascending range in one unit.
+fn range_start(first: Number, second: &Number) -> Option<Number> {
+	let first = first.sharing(second, true);
+	(first.unit.kind == second.unit.kind && first.value < second.value).then_some(first)
+}
+
+/// Whether `tail` can be a remark rather than a continuation of a figure.
+fn ends_quantity(tail: &str) -> bool {
+	tail.is_empty() || tail.starts_with(char::is_whitespace)
 }
 
 /// The longest number `text` starts with that ends where a word or a figure
 /// can, and what follows it.
 fn lead(text: &str) -> Option<(Number, &str)> {
-	let ends = text
+	let prefix = &text[..text.floor_char_boundary(MAX_QUANTITY + char::MAX_LEN_UTF8)];
+	let ends = prefix
 		.char_indices()
 		.filter(|&(at, c)| {
 			at > 0
+				&& at <= MAX_QUANTITY
 				&& (c.is_whitespace()
 					|| matches!(c, '/' | '+' | '±' | '-' | '−' | '–' | '—' | ',' | ';' | '('))
 		})
 		.map(|(at, _)| at);
-	iter::once(text.len()).chain(ends.rev()).find_map(|end| {
-		let figure = text[..end].trim_end();
-		Some((number(figure)?, &text[figure.len()..]))
-	})
+	(text.len() <= MAX_QUANTITY)
+		.then_some(text.len())
+		.into_iter()
+		.chain(ends.rev())
+		.find_map(|end| {
+			let figure = text[..end].trim_end();
+			Some((number(figure)?, &text[figure.len()..]))
+		})
 }
 
 /// `cell` without a note in parentheses at its end.
@@ -752,9 +834,23 @@ fn names_ids(name: &str) -> bool {
 	let last = name.split_whitespace().next_back().unwrap_or_default();
 	is_ordinal(last)
 		|| is_any(last, &[
-			"id", "ids", "port", "pid", "line", "pr", "issue", "commit", "row", "priority", "status",
+			"id", "ids", "port", "pid", "line", "issue", "commit", "row", "priority", "status",
 			"code", "seed", "page", "phone",
 		])
+}
+
+/// Whether `name` ends in the ambiguous abbreviation `PR`.
+fn is_pr(name: &str) -> bool {
+	name
+		.split_whitespace()
+		.next_back()
+		.is_some_and(|word| word.eq_ignore_ascii_case("pr"))
+}
+
+/// A whole pull request number, optionally prefixed by `#`.
+fn pr_number(text: &str) -> bool {
+	let digits = text.strip_prefix('#').unwrap_or(text);
+	!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The first word of header `name`.
