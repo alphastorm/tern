@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - Antigravity shows its own symbol in tabs, the agent picker and the Spine chat style, where it had a sparkle
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
