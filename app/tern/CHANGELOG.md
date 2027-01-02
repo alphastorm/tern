@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Changed
+
+#### omp & agent chats
+
+- ACP chats break slash command ties using prompt history and show the current model and, when there’s a choice, the current mode
+
 ### Fixed
 
 #### Windows

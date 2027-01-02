@@ -90,6 +90,12 @@ default applies (for Antigravity, the model saved by `agy`). Tern never
 changes the agent's settings, and reopening a chat doesn't apply your last
 pick to it.
 
+Type `/` to see the chat's commands. An exact name comes first. When
+commands match equally well, the ones that appear most often in prompt
+history come first. History keeps only one copy of identical prompts sent
+in a row. `/model` shows the current model when known; `/mode` shows the
+current mode when the agent offers a choice.
+
 After one of these agents was updated, the next new chat with it opens with
 a **What's New** card: the release notes since the version you last used,
 folded by kind. Type `/changelog` to see the notes of the installed version

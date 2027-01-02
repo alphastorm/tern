@@ -7,6 +7,8 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+use stencil_hash::HashMap;
+
 /// The prompts kept.
 const MAX: usize = 500;
 
@@ -52,6 +54,22 @@ impl History {
 			tracing::warn!(%error, path = %path.display(), "the prompt history was not saved");
 		}
 	}
+}
+
+/// How often each leading slash command appears in the saved prompts.
+pub fn command_uses(prompts: &[String]) -> HashMap<&str, usize> {
+	let mut used = HashMap::default();
+	for text in prompts {
+		if let Some(command) = text.strip_prefix('/') {
+			let (name, _) = command
+				.split_once(char::is_whitespace)
+				.unwrap_or((command, ""));
+			if !name.is_empty() {
+				*used.entry(name).or_default() += 1;
+			}
+		}
+	}
+	used
 }
 
 /// The direction of history navigation.

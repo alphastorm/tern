@@ -921,11 +921,16 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 const HELLO: &[u8] = b"\x1b_tsp;r;{\"r\":\"hello\",\"v\":1,\"credits\":2}\x1b\\";
 
 /// A terminal that reads what the test queues, Tern's `hello` reply first,
-/// and drops what the chat writes.
-struct Scripted(flume::Receiver<Vec<u8>>);
+/// and captures what the chat writes if requested.
+struct Scripted(flume::Receiver<Vec<u8>>, Option<flume::Sender<Vec<u8>>>);
 
 impl tern_sdk::term::Terminal for Scripted {
-	fn write(&mut self, _: &[u8]) -> io::Result<()> {
+	fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+		if let Some(output) = &self.1 {
+			output
+				.send(bytes.to_vec())
+				.expect("the test's terminal reader");
+		}
 		Ok(())
 	}
 
@@ -1044,6 +1049,10 @@ impl Chat {
 	/// A chat connected to its scripted agent, before `initialize` answered
 	/// and before a session opened.
 	fn opening() -> Self {
+		Self::opening_with_output(None)
+	}
+
+	fn opening_with_output(output: Option<flume::Sender<Vec<u8>>>) -> Self {
 		let cwd = tempfile::tempdir().expect("cwd");
 		let dir = cwd.path();
 		let agent = stencil_acp::catalog::Agent {
@@ -1089,12 +1098,14 @@ impl Chat {
 		};
 		let (input, typed) = flume::unbounded();
 		input.send(HELLO.to_vec()).expect("the terminal");
-		let mut tern = Session::with_terminal(Scripted(typed), Options::new().record(None))
+		// The output-only fixture doesn't send frame acknowledgements.
+		let surface = SurfaceOptions::inline()
+			.id(SURFACE)
+			.listen(output.is_none());
+		let mut tern = Session::with_terminal(Scripted(typed, output), Options::new().record(None))
 			.expect("the handshake")
 			.expect("a TSP session");
-		let sf = tern
-			.open(SurfaceOptions::inline().id(SURFACE))
-			.expect("the surface");
+		let sf = tern.open(surface).expect("the surface");
 		let mut ui = Ui { tern, sf, focus: None };
 		let mut app = App::new(launch, Options::new().record(None), &mut ui);
 		// Not whatever Antigravity settings this machine has.
@@ -3465,7 +3476,11 @@ fn the_command_list_shows_each_commands_own_icon() {
 	let [new, rewind, review] = ["new", "rewind", "review"].map(|name| {
 		chat.app.draft.composer.set(format!("/{name}"), None);
 		chat.app.render(&mut chat.ui);
-		let list = chat.app.draft.completion.node("dock.composer.editor");
+		let list = chat
+			.app
+			.draft
+			.completion
+			.node("dock.composer.editor", None, None);
 		let list = list.expect("the open list").to_json();
 		icon(&list, name).expect("the command's row").clone()
 	});
@@ -3473,4 +3488,85 @@ fn the_command_list_shows_each_commands_own_icon() {
 	assert_ne!(new, "slash");
 	assert_ne!(rewind, "slash");
 	assert_ne!(new, rewind);
+}
+
+#[test]
+fn slash_command_rows_show_live_model_and_mode_names() {
+	#[derive(serde::Deserialize)]
+	struct Frame {
+		ops: Vec<Value>,
+	}
+
+	fn find<'a>(node: &'a Value, matches: &impl Fn(&Value) -> bool) -> Option<&'a Value> {
+		if matches(node) {
+			Some(node)
+		} else {
+			node["c"]
+				.as_array()?
+				.iter()
+				.find_map(|child| find(child, matches))
+		}
+	}
+
+	let (output, written) = flume::unbounded();
+	let mut chat = Chat::opening_with_output(Some(output));
+	chat.open_first(json!({"protocolVersion": 1}));
+	chat.app.draft.composer.set("/", None);
+	let render = |chat: &mut Chat| {
+		chat.app.render(&mut chat.ui);
+		let bytes: Vec<u8> = written.try_iter().flatten().collect();
+		std::str::from_utf8(&bytes)
+			.expect("UTF-8 terminal output")
+			.split("\x1b_tsp;f;")
+			.skip(1)
+			.flat_map(|chunk| {
+				let (frame, _) = chunk.split_once("\x1b\\").expect("end of frame");
+				serde_json::from_str::<Frame>(frame)
+					.expect("a TSP frame")
+					.ops
+			})
+			.collect::<Vec<_>>()
+	};
+	let opened = render(&mut chat);
+	let menu = opened
+		.iter()
+		.filter(|op| op[0] == "add")
+		.find_map(|op| find(&op[4], &|node| node["p"]["role"] == "omp.autocomplete"))
+		.expect("App::render must emit the command list");
+	let [agent, model_row, mode_row] = ["agent", "model", "mode"].map(|name| {
+		let item = find(menu, &|node| node["k"] == "item" && node["p"]["label"] == name)
+			.expect("the command's row");
+		assert!(item["p"].get("value").is_none(), "/{name}");
+		item["id"].as_str().expect("the row id")
+	});
+	for (model, mode, model_name, mode_name) in
+		[("astra", "plan", "Astra", "Plan"), ("nova", "work", "Nova", "Work")]
+	{
+		chat.update_in(
+			"s1",
+			json!({
+				"sessionUpdate": "config_option_update",
+				"configOptions": [
+					{"id": "model", "name": "Model", "category": "model", "type": "select",
+						"currentValue": model, "options": [
+							{"value": "astra", "name": "Astra"}, {"value": "nova", "name": "Nova"}]},
+					{"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+						"currentValue": mode, "options": [
+							{"value": "plan", "name": "Plan"}, {"value": "work", "name": "Work"}]},
+				],
+			}),
+		);
+		let ops = render(&mut chat);
+		for (id, value) in [(model_row, model_name), (mode_row, mode_name)] {
+			assert!(
+				ops.iter()
+					.any(|op| op[0] == "set" && op[1] == id && op[2]["value"] == value),
+				"missing {value} on {id}: {ops:?}"
+			);
+		}
+		assert!(
+			ops.iter()
+				.all(|op| op[0] != "set" || op[1] != agent || op[2].get("value").is_none())
+		);
+	}
 }

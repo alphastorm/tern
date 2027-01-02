@@ -37,6 +37,30 @@ impl App {
 		}
 	}
 
+	/// The session's active mode, when the agent offers a choice.
+	pub(super) fn active_mode(&self) -> Option<&str> {
+		match self
+			.session
+			.modes
+			.as_ref()
+			.filter(|m| m.available_modes.len() > 1)
+		{
+			Some(modes) => {
+				let current = self.transcript.session.mode.as_deref();
+				modes
+					.available_modes
+					.iter()
+					.find(|m| Some(&*m.id.0) == current)
+					.map(|m| m.name.as_str())
+			},
+			None => {
+				select_of(&self.transcript.session.config, &acp::SessionConfigOptionCategory::Mode)
+					.filter(|(_, s)| choices(s).len() > 1)
+					.and_then(|(_, s)| current_name(s))
+			},
+		}
+	}
+
 	/// The session's thought level, when the agent has one.
 	pub(super) fn active_effort(&self) -> Option<&acp::SessionConfigSelectOption> {
 		select_of(&self.transcript.session.config, &acp::SessionConfigOptionCategory::ThoughtLevel)
@@ -78,7 +102,7 @@ impl App {
 			let commands = self.all_commands();
 			self.draft.completion.update(
 				&self.draft.composer,
-				&commands,
+				commands,
 				&self.transcript.session.commands,
 				&mut self.draft.files,
 				&self.launch.cwd,
@@ -113,27 +137,9 @@ impl App {
 				.age
 				.get_or_insert_with(|| i64::try_from(turn.started.elapsed().as_millis()).unwrap_or(0))
 		});
-		let config = &self.transcript.session.config;
-		let model = self.active_model().unwrap_or(&self.launch.agent.name);
+		let model = self.active_model();
 		let effort = self.active_effort();
-		let mode = match self
-			.session
-			.modes
-			.as_ref()
-			.filter(|m| m.available_modes.len() > 1)
-		{
-			Some(modes) => {
-				let current = self.transcript.session.mode.as_deref();
-				modes
-					.available_modes
-					.iter()
-					.find(|m| Some(&*m.id.0) == current)
-					.map(|m| m.name.as_str())
-			},
-			None => select_of(config, &acp::SessionConfigOptionCategory::Mode)
-				.filter(|(_, s)| choices(s).len() > 1)
-				.and_then(|(_, s)| current_name(s)),
-		};
+		let mode = self.active_mode();
 		let label = self.transcript.working().map_or_else(
 			|| {
 				if self.prompts.turn.as_ref().is_some_and(|turn| turn.stopping) {
@@ -173,7 +179,7 @@ impl App {
 				tray: ui.tern.caps().has_feature("tray"),
 				child,
 				now,
-				model,
+				model: model.unwrap_or(&self.launch.agent.name),
 				effort,
 				mode,
 				context: usage.map(|u| (u.used, u.size)),
@@ -184,7 +190,7 @@ impl App {
 			self.overlays.dialog(DIALOG_ID),
 		);
 		let mut layer = self.overlays.nodes();
-		if !modal && let Some(node) = self.draft.completion.node(INPUT_ID) {
+		if !modal && let Some(node) = self.draft.completion.node(INPUT_ID, model, mode) {
 			layer.push(node);
 		}
 		let mut dock = tern_sdk::ui::Node::from(dock);

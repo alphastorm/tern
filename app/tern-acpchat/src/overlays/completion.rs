@@ -6,7 +6,7 @@
 //! agent's command takes input, its `input.hint` shows as ghost text until
 //! an argument is typed.
 
-use std::path::Path;
+use std::{cmp::Reverse, path::Path};
 
 use stencil_acp::acp;
 use stencil_textbuf::trigger::{self, Start};
@@ -15,6 +15,7 @@ use tern_sdk::{Key, Node, ui};
 use crate::{
 	composer::Composer,
 	files::Files,
+	history,
 	msg::Msg,
 	overlay::{Action, item_key},
 };
@@ -113,7 +114,7 @@ impl Completion {
 	pub fn update(
 		&mut self,
 		composer: &Composer,
-		commands: &[Command],
+		mut commands: Vec<Command>,
 		agent: &[acp::AvailableCommand],
 		files: &mut Files,
 		cwd: &Path,
@@ -144,14 +145,27 @@ impl Completion {
 				canonical = format!("ck:{skill}");
 				query = &canonical;
 			}
-			let ranked = stencil_textbuf::fuzzy::rank(commands.iter(), query, |c| c.name.as_str());
+			// Rank preserves this order only among equally good matches.
+			let used = history::command_uses(composer.history());
+			if !used.is_empty() {
+				commands.sort_by_key(|c| Reverse(used.get(c.name.as_str()).copied().unwrap_or(0)));
+			}
+			let mut ranked = stencil_textbuf::fuzzy::rank(commands, query, |c| c.name.as_str());
+			// A popular extension of the name must not take Enter from the exact
+			// command.
+			if !query.is_empty()
+				&& let Some(at) = ranked.iter().position(|hit| hit.item.name == query)
+				&& at > 0
+			{
+				ranked[..=at].rotate_right(1);
+			}
 			self.rows = ranked
 				.into_iter()
 				.take(LIMIT)
 				.map(|hit| Row {
 					text:   format!("/{} ", hit.item.name),
-					label:  hit.item.name.clone(),
-					detail: (!hit.item.about.is_empty()).then(|| hit.item.about.clone()),
+					label:  hit.item.name,
+					detail: (!hit.item.about.is_empty()).then_some(hit.item.about),
 					icon:   hit.item.icon,
 				})
 				.collect();
@@ -298,8 +312,8 @@ impl Completion {
 	}
 
 	/// The list's overlay for `layer`, anchored at `input`'s caret (none
-	/// while closed).
-	pub fn node(&self, input: &str) -> Option<Node<Msg>> {
+	/// while closed). `model` and `mode` are the current session settings.
+	pub fn node(&self, input: &str, model: Option<&str>, mode: Option<&str>) -> Option<Node<Msg>> {
 		if !self.is_open() {
 			return None;
 		}
@@ -309,6 +323,13 @@ impl Completion {
 			let mut item = ui::item(r.label.as_str()).key(i).icon(r.icon);
 			if let Some(detail) = &r.detail {
 				item = item.detail(ui::span(detail.as_str()).style("dim"));
+			}
+			if let Some(value) = match (r.text.starts_with('/'), r.label.as_str()) {
+				(true, "model") => model,
+				(true, "mode") => mode,
+				_ => None,
+			} {
+				item = item.value(value);
 			}
 			item
 		});
@@ -367,12 +388,12 @@ mod tests {
 	fn ghost(text: &str) -> String {
 		let mut completion = Completion::default();
 		let composer = composer(text);
-		let commands = [Command {
+		let commands = vec![Command {
 			name:  "review".to_owned(),
 			about: "Review a file".to_owned(),
 			icon:  "action",
 		}];
-		completion.update(&composer, &commands, &agent(), &mut Files::default(), Path::new("/"));
+		completion.update(&composer, commands, &agent(), &mut Files::default(), Path::new("/"));
 		completion.ghost(&composer)
 	}
 
@@ -388,14 +409,14 @@ mod tests {
 	fn a_dashed_skill_name_finds_its_namespaced_command_and_late_commands_reopen_the_list() {
 		let mut completion = Completion::default();
 		let composer = composer("/ck-co");
-		completion.update(&composer, &[], &[], &mut Files::default(), Path::new("/"));
+		completion.update(&composer, Vec::new(), &[], &mut Files::default(), Path::new("/"));
 		assert!(!completion.is_open(), "the agent listed nothing yet");
-		let commands = [
+		let commands = vec![
 			Command { name: "ck:cook".to_owned(), about: "Cook".to_owned(), icon: "action" },
 			Command { name: "cost".to_owned(), about: String::new(), icon: "action" },
 		];
 		completion.commands_changed();
-		completion.update(&composer, &commands, &[], &mut Files::default(), Path::new("/"));
+		completion.update(&composer, commands, &[], &mut Files::default(), Path::new("/"));
 		assert_eq!(completion.rows.first().map(|r| r.label.as_str()), Some("ck:cook"));
 	}
 
@@ -407,27 +428,75 @@ mod tests {
 		std::fs::write(root.join("a.mp3 notes.pdf"), b"%PDF").unwrap();
 		let mut composer = composer("see @notes");
 		let mut completion = Completion::default();
-		completion.update(&composer, &[], &[], &mut Files::default(), root);
+		completion.update(&composer, Vec::new(), &[], &mut Files::default(), root);
 		assert!(completion.key_press(&Key::named("tab"), &mut composer));
 		let prompt =
 			crate::prompt::build(&composer.text, root, Vec::new(), &acp::PromptCapabilities::new());
 		assert!(matches!(prompt.media.as_slice(), [file] if file.name == "a.mp3 notes.pdf"));
 	}
 
+	fn listed(draft: &str, history: History, names: &[&str]) -> Vec<String> {
+		let mut composer = Composer::new(history);
+		composer.set(draft, None);
+		let commands = names
+			.iter()
+			.map(|name| Command { name: (*name).to_owned(), about: String::new(), icon: "action" })
+			.collect();
+		let mut completion = Completion::default();
+		completion.update(&composer, commands, &[], &mut Files::default(), Path::new("/"));
+		completion.rows.into_iter().map(|row| row.label).collect()
+	}
+
+	#[test]
+	fn slash_command_usage_breaks_only_equal_matches() {
+		let names = ["agent", "sessions", "session", "reset-sessions", "sort"];
+		let mut history = History::default();
+		assert_eq!(listed("/", history.clone(), &names), names);
+		for prompt in [
+			"/reset-sessions kernel",
+			"/sessions yesterday",
+			"look at /agent",
+			"/reset-sessions docs",
+			"/sessions later",
+			"/reset-sessions build",
+			"/sort files",
+		] {
+			history.push(prompt);
+		}
+		assert_eq!(listed("/", history.clone(), &names), [
+			"reset-sessions",
+			"sessions",
+			"sort",
+			"agent",
+			"session",
+		]);
+		assert_eq!(listed("/s", history, &names), ["sessions", "sort", "session", "reset-sessions"]);
+	}
+
+	#[test]
+	fn slash_command_exact_match_precedes_a_more_used_prefix_match() {
+		let mut history = History::default();
+		history.push("/sessions");
+		history.push("/sessions other");
+		assert_eq!(listed("/session", history, &["sessions", "session"]), ["session", "sessions"]);
+	}
+
 	#[test]
 	fn accepting_the_row_leads_to_the_hint() {
 		let mut completion = Completion::default();
 		let mut composer = composer("/rev");
-		let commands = [Command {
-			name:  "review".to_owned(),
-			about: "Review a file".to_owned(),
-			icon:  "action",
-		}];
+		let commands = || {
+			vec![Command {
+				name:  "review".to_owned(),
+				about: "Review a file".to_owned(),
+				icon:  "action",
+			}]
+		};
 		let agent = agent();
-		completion.update(&composer, &commands, &agent, &mut Files::default(), Path::new("/"));
+		completion.update(&composer, commands(), &agent, &mut Files::default(), Path::new("/"));
 		assert!(completion.key_press(&Key::named("tab"), &mut composer));
 		assert_eq!(composer.text, "/review ");
-		completion.update(&composer, &commands, &agent, &mut Files::default(), Path::new("/"));
+		completion.update(&composer, commands(), &agent, &mut Files::default(), Path::new("/"));
 		assert_eq!(completion.ghost(&composer), "file to review");
 	}
 }
