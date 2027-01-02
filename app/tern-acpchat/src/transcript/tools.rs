@@ -4,6 +4,31 @@
 use super::*;
 
 impl Transcript {
+	/// Call `id`, a command that still runs, printed `text`: its agent sends the
+	/// output only once the command has ended. Whether it does still run.
+	pub(crate) fn printed(&mut self, id: &str, text: &str) -> bool {
+		let running = self.tool(id).is_some_and(|tool| !tool.status.settled());
+		if running {
+			self.with_tool(id, |tool| tool.term.get_or_insert_default().output.push_str(text));
+		}
+		running
+	}
+
+	/// The result of call `id`, if it's there, takes the place of what it
+	/// [`printed`](Self::printed).
+	pub(crate) fn drop_printed(&mut self, id: &str) {
+		let ended = self.tool(id).is_some_and(|tool| {
+			tool.status.settled()
+				&& tool.term.is_some()
+				&& (tool.raw_output.is_some() || !tool.content.is_empty())
+		});
+		if ended {
+			self.with_tool(id, |tool| tool.term = None);
+			// With a terminal left open it counted as a command that runs on.
+			self.track_job(id);
+		}
+	}
+
 	/// Runs `f` on call `id`, bumping its entry's revision (and its
 	/// ancestors' entries').
 	pub(crate) fn with_tool<R>(&mut self, id: &str, f: impl FnOnce(&mut Tool) -> R) -> Option<R> {

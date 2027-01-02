@@ -388,6 +388,8 @@ struct SessionState {
 	pictures: Option<Receiver<Vec<(String, PathBuf)>>>,
 	/// What agy itself keeps of the open Antigravity chat, on its way.
 	past:     Option<Reading>,
+	/// What Antigravity's running commands print, while there are any.
+	live:     Option<crate::agy::live::Live>,
 	/// Where the looks after the last two turns ended in agy's log. The next
 	/// one starts at the older: the newer may have passed what belongs to calls
 	/// that the chat hadn't heard of yet.
@@ -578,6 +580,7 @@ impl App {
 				observer: None,
 				pictures: None,
 				past:     None,
+				live:     None,
 				logged:   [0; 2],
 				owed:     Vec::new(),
 				ended:    false,

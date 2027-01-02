@@ -67,6 +67,57 @@ fn a_reopened_antigravity_chat_keeps_its_times_and_tokens() {
 }
 
 #[test]
+fn a_running_command_shows_what_it_prints_until_its_result_comes() {
+	// The call that `store` has as step 4.
+	const CALL: &str = "c71809f1-ae58-4aa7-826b-b88f827ffe80";
+	let home = tempfile::tempdir().expect("home");
+	store(home.path());
+	let mut chat =
+		Chat::opened(json!({"protocolVersion": 1, "agentInfo": {"name": "agy", "version": "1.6.7"}}));
+	chat.app.home = Some(home.path().to_owned());
+	chat.app.session.id = Some(acp::SessionId::new(SESSION));
+	chat.submit("sweep", Delivery::Interrupt);
+	let output = |chat: &Chat| {
+		let tool = chat.app.transcript.tool(CALL).expect("the call");
+		tool.term.as_ref().map(|term| term.output.clone())
+	};
+	chat.update_in(
+		SESSION,
+		json!({"sessionUpdate": "tool_call", "toolCallId": CALL, "title": "./sweep.sh",
+			"kind": "execute", "status": "in_progress",
+			"rawInput": {"toolName": "run_command", "CommandLine": "./sweep.sh"}}),
+	);
+	chat.app.poll(&mut chat.ui);
+	assert_eq!(output(&chat), None);
+	let tasks = home
+		.path()
+		.join(".gemini/antigravity-cli/brain")
+		.join(SESSION)
+		.join(".system_generated/tasks");
+	std::fs::create_dir_all(&tasks).expect("agy's folder");
+	std::fs::write(tasks.join("task-4.log"), "fold 1 of 5\r\n").expect("the log");
+	let deadline = Instant::now() + Duration::from_secs(20);
+	while output(&chat).is_none() {
+		assert!(Instant::now() < deadline, "nothing of the log came");
+		chat.app.poll(&mut chat.ui);
+		std::thread::sleep(Duration::from_millis(1));
+	}
+	assert_eq!(output(&chat).as_deref(), Some("fold 1 of 5\r\n"));
+
+	let result =
+		"Duration: 12s\nCommand exited with code 0.\n\nCommand output:\nfold 1 of 5\r\nall done";
+	chat.update_in(
+		SESSION,
+		json!({"sessionUpdate": "tool_call_update", "toolCallId": CALL, "status": "completed",
+			"content": [{"type": "content", "content": {"type": "text", "text": result}}],
+			"rawOutput": {"output": result, "exit_code": 0}}),
+	);
+	assert_eq!(output(&chat), None, "the result says it all");
+	chat.app.poll(&mut chat.ui);
+	assert!(chat.app.session.live.is_none(), "no command runs any more");
+}
+
+#[test]
 fn times_still_on_their_way_stay_with_their_own_chat() {
 	let home = tempfile::tempdir().expect("home");
 	store(home.path());

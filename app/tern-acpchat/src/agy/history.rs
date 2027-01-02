@@ -326,6 +326,13 @@ fn steps(home: &Path, session: &str, first: u64) -> io::Result<Vec<Record>> {
 	query(&db, first).map_err(io::Error::other)
 }
 
+/// The tool call that step `step` of conversation `session` ran.
+pub(super) fn call(home: &Path, session: &str, step: u64) -> Option<String> {
+	let stored = steps(home, session, step).ok()?;
+	let ran = stored.into_iter().find(|record| record.index == step)?;
+	(!ran.call.is_empty()).then_some(ran.call)
+}
+
 fn query(db: &Path, first: u64) -> rusqlite::Result<Vec<Record>> {
 	let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 	conn.busy_timeout(Duration::from_secs(1))?;

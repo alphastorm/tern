@@ -86,6 +86,7 @@ impl App {
 			}
 		}
 		self.take_past();
+		self.take_printed();
 		if changed && self.overlays.contains(Roster::KEY) {
 			self
 				.overlays
@@ -94,6 +95,23 @@ impl App {
 		self.refresh_log();
 		self.show_waiting();
 		self.sync_status(ui);
+	}
+
+	/// Shows what Antigravity's commands print while they run, which it doesn't
+	/// send before they end.
+	fn take_printed(&mut self) {
+		if !self.agy() || self.transcript.jobs().next().is_none() {
+			self.session.live = None;
+			return;
+		}
+		if self.session.live.is_none()
+			&& let (Some(home), Some(id)) = (&self.home, &self.session.id)
+		{
+			self.session.live = agy::live::Live::follow(home, &id.0, self.wake());
+		}
+		for (call, text) in self.session.live.iter().flat_map(agy::live::Live::printed) {
+			self.screen.dirty |= self.transcript.printed(&call, &text);
+		}
 	}
 
 	/// Completes the chat with what agy's own records say of it once they are
@@ -221,6 +239,9 @@ impl App {
 					self.refresh_config_overlay();
 				}
 				let owed = agy_call.clone();
+				if let Some(id) = &agy_call {
+					self.transcript.drop_printed(&id.0);
+				}
 				if let Some(id) = agy_call
 					&& let Some(call) = self.transcript.agy_launch(&id.0)
 				{

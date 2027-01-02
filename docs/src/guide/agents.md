@@ -122,6 +122,12 @@ where the context was compacted. In a running chat, a divider marks each
 compaction, with the tokens before and after it once they are known; click it
 for the summary.
 
+In **Antigravity** chats, a command that takes longer shows what it prints
+while it still runs: its card has the output so far, the line above the
+composer the newest line. Antigravity sends the output only when the command
+ends, so Tern follows the log it writes once a command has gone to the
+background, in most cases after ten seconds.
+
 In **Antigravity** chats, type `/btw` and a question to ask it on the side,
 even while a turn runs. A copy of the session answers in a note where you
 asked, with the chat's model and settings; the chat itself never sees the

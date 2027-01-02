@@ -19,6 +19,7 @@ use stencil_thread::{Builder, Qos, Wake};
 use crate::{config::select_of, model::ToolStatus, transcript::now_ms};
 
 pub mod history;
+pub(crate) mod live;
 pub(crate) mod quota;
 mod steps;
 use steps::Progress;
