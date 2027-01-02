@@ -15,6 +15,10 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+#### omp & agent chats
+
+- Typing a letter on the choices of an omp question did nothing; it now starts your own answer
+
 #### Windows
 
 - Files, Git status, themes and plugins did not notice a file edited in place

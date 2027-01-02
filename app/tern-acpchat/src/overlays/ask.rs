@@ -801,6 +801,15 @@ impl Ask {
 		}
 	}
 
+	/// The own-words answer belonging to the choices under the keys.
+	fn own_words(&self) -> Option<usize> {
+		let question = &self.fields[self.at].name;
+		self
+			.fields
+			.iter()
+			.position(|field| field.other && field.companion.as_ref() == Some(question))
+	}
+
 	/// Enter: the next field, or submit on the last one. A question's Other
 	/// answer is passed by, as the pick answers it.
 	fn advance(&mut self) -> Step {
@@ -1038,6 +1047,14 @@ impl Overlay for Ask {
 		if key.is("shift+tab") {
 			self.at = (self.at + count - 1) % count;
 			return Step::Stay;
+		}
+		if !self.fields[self.at].typed()
+			&& key
+				.typed()
+				.is_some_and(|text| text.starts_with(char::is_alphabetic))
+			&& let Some(own) = self.own_words()
+		{
+			self.at = own;
 		}
 		let field = &mut self.fields[self.at];
 		if field.typed() {
@@ -1423,6 +1440,24 @@ mod tests {
 		ask.action(Action::Focus("f2".into()));
 		type_text(&mut ask, "pan");
 		assert_eq!(accepted(ask.key_press(&Key::named("enter"))), json!({"country": "Japan"}));
+	}
+
+	#[test]
+	fn letters_over_choices_begin_an_own_words_answer() {
+		let mut ask = omp_ask(None);
+		type_text(&mut ask, "just duckdb");
+		assert_eq!(
+			accepted(ask.key_press(&Key::named("enter"))),
+			json!({"db__other": "just duckdb"})
+		);
+
+		let mut ask = omp_ask(None);
+		type_text(&mut ask, "2");
+		assert_eq!(accepted(ask.key_press(&Key::named("enter"))), json!({"db": "pg"}));
+
+		let mut ask = omp_ask(None);
+		ask.key_press(&Key::named("space"));
+		assert_eq!(accepted(ask.key_press(&Key::named("enter"))), json!({"db": "sqlite"}));
 	}
 
 	#[test]

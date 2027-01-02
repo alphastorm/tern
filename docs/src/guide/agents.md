@@ -170,6 +170,10 @@ pick an option, ⌫ puts a card off, O opens its Options and Esc steps back.
 working now and earlier notifications, grouped per tab. **Peek next
 waiting** ⇧⌘U (Ctrl+Alt+U) brings up the pane that has waited longest.
 
+When an omp question offers an **Other** answer, type a letter while its
+choices have focus to start writing your own answer. Space still picks the
+highlighted choice, and pasting over the choices goes to the composer.
+
 While Tern is in the background, an agent waiting for you, or finishing its
 turn, can post a system notification: Settings › Agents › Notifications ›
 Needs attention and Turn finished. On a paired phone they arrive as
