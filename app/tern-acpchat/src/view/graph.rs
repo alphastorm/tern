@@ -6,8 +6,8 @@
 //! agent's text.
 //!
 //! - [`plan`] decides whether a table's numbers compare and how: bars per
-//!   category, lines along a sequence. A table it cannot read whole gets no
-//!   chart.
+//!   category, lines along a sequence. A table it would lose most of the
+//!   numbers of gets no chart.
 //! - [`svg`] draws the plan in the figure palette (`var(--c1)`, …).
 
 use std::borrow::Cow;

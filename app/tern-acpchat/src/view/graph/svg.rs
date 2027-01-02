@@ -23,8 +23,13 @@ const GAP: f64 = 28.0;
 /// A bar row's height, and its bar's.
 const ROW: f64 = 24.0;
 const BAR: f64 = 12.0;
-/// The header line's height.
+/// The header line's height, and what a title's second line adds.
 const HEAD: f64 = 24.0;
+const LEAD: f64 = 15.0;
+/// The widest a panel gets for its title.
+const TITLE: f64 = 180.0;
+/// The widest a figure beside a bar gets.
+const FIGURE: f64 = 140.0;
 /// The label column's width limit.
 const LABELS: f64 = 200.0;
 /// The room a panel's bars get: one panel, then one of several.
@@ -54,6 +59,19 @@ pub fn draw(plan: &Plan) -> String {
 	)
 }
 
+/// A measure's column of bars.
+struct Panel<'a> {
+	measure: &'a Measure,
+	/// The values its bars' room spans.
+	domain:  (f64, f64),
+	/// Its title's lines, the second one empty when one is enough.
+	title:   (&'a str, &'a str),
+	/// The width of the figures beside its bars.
+	figures: f64,
+	/// Its whole width.
+	width:   f64,
+}
+
 /// Draws bars, panels side by side and wrapped below the labels again when
 /// they outgrow [`WRAP`]; returns the drawing's size.
 fn bars(out: &mut String, plan: &Plan) -> (f64, f64) {
@@ -69,14 +87,20 @@ fn bars(out: &mut String, plan: &Plan) -> (f64, f64) {
 		.map(|l| text_width(l))
 		.fold(0.0, f64::max)
 		.min(LABELS);
-	// Each panel with its figures' and its own width.
-	let panels: Vec<(&Measure, (f64, f64), f64, f64)> = plan
+	let panels: Vec<Panel<'_>> = plan
 		.measures
 		.iter()
 		.zip(domains)
-		.map(|(m, domain)| {
-			let figures = m.numbers().map(|n| text_width(&n.text)).fold(0.0, f64::max);
-			(m, domain, figures, bar + 8.0 + figures)
+		.map(|(measure, domain)| {
+			let figures = measure
+				.numbers()
+				.map(|n| text_width(&n.text))
+				.fold(0.0, f64::max)
+				.min(FIGURE);
+			let width = bar + 8.0 + figures;
+			let title = title(&measure.name, width);
+			let named = text_width(title.0).max(text_width(title.1)).min(TITLE);
+			Panel { measure, domain, title, figures, width: width.max(named) }
 		})
 		.collect();
 	let (mut width, mut y) = (0.0_f64, PAD);
@@ -84,27 +108,36 @@ fn bars(out: &mut String, plan: &Plan) -> (f64, f64) {
 	while !rest.is_empty() {
 		let mut x = PAD + label;
 		let mut fits = 0;
-		for (.., panel) in rest {
-			if fits > 0 && x + GAP + panel > WRAP {
+		for panel in rest {
+			if fits > 0 && x + GAP + panel.width > WRAP {
 				break;
 			}
-			x += GAP + panel;
+			x += GAP + panel.width;
 			fits += 1;
 		}
 		width = width.max(x + PAD);
 		let (row, later) = rest.split_at(fits);
 		rest = later;
+		let second = row.iter().any(|p| !p.title.1.is_empty());
+		let head = if second { HEAD + LEAD } else { HEAD };
 		for (i, name) in plan.labels.iter().enumerate() {
-			let at = y + ROW.mul_add(i as f64, HEAD) + ROW / 2.0;
+			let at = y + ROW.mul_add(i as f64, head) + ROW / 2.0;
 			text(out, PAD, at, "start", "fg", &fit(name, label));
 		}
 		let mut x = PAD + label;
-		for (m, (low, high), figures, panel) in row {
+		for &Panel { measure, domain: (low, high), title: (first, second), figures, width } in row {
 			x += GAP;
-			text(out, x, y + HEAD / 2.0, "start", "muted", &fit(&m.name, *panel));
+			// One line stands right above the bars.
+			let last = y + head - HEAD / 2.0;
+			if second.is_empty() {
+				text(out, x, last, "start", "muted", &fit(first, width));
+			} else {
+				text(out, x, last - LEAD, "start", "muted", &fit(first, width));
+				text(out, x, last, "start", "muted", &fit(second, width));
+			}
 			let place = |v: f64| x + (v - low) / (high - low) * bar;
-			for (i, value) in m.values.iter().enumerate() {
-				let at = y + ROW.mul_add(i as f64, HEAD) + ROW / 2.0;
+			for (i, value) in measure.values.iter().enumerate() {
+				let at = y + ROW.mul_add(i as f64, head) + ROW / 2.0;
 				let end = x + bar + 8.0 + figures;
 				let Some(n) = value else {
 					text(out, end, at, "end", "muted", "–");
@@ -118,11 +151,11 @@ fn bars(out: &mut String, plan: &Plan) -> (f64, f64) {
 					at - BAR / 2.0,
 					(to - from).max(1.0),
 				);
-				text(out, end, at, "end", "fg", &n.text);
+				text(out, end, at, "end", "fg", &fit(&n.text, figures));
 			}
-			x += panel;
+			x += width;
 		}
-		y += ROW.mul_add(plan.labels.len() as f64, HEAD) + if rest.is_empty() { PAD } else { GAP };
+		y += ROW.mul_add(plan.labels.len() as f64, head) + if rest.is_empty() { PAD } else { GAP };
 	}
 	(width, y)
 }
@@ -333,6 +366,19 @@ fn text(out: &mut String, x: f64, y: f64, anchor: &str, fill: &str, content: &st
 		 fill=\"var(--{fill})\">{}</text>",
 		escape(content)
 	);
+}
+
+/// `name` as the title over a panel `width` wide: whole when it fits, else in
+/// two lines broken where the longer one is shortest.
+fn title(name: &str, width: f64) -> (&str, &str) {
+	if text_width(name) <= width {
+		return (name, "");
+	}
+	name
+		.match_indices(' ')
+		.map(|(at, _)| (name[..at].trim_end(), name[at..].trim_start()))
+		.min_by_key(|(a, b)| a.visible_width().max(b.visible_width()))
+		.unwrap_or((name, ""))
 }
 
 /// The width `s` is laid out at.

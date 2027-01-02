@@ -1,12 +1,15 @@
 //! Reads a table of numbers into a [`Plan`].
 //!
-//! It is strict: a column counts as a measure only when every cell in it is a
-//! number of one unit or blank, and identifiers, versions, dates, ranges and
-//! mixed units are no numbers.
+//! A column counts as a measure when every cell in it is blank or leads with
+//! a number of one unit ([`reading`]); identifiers, versions, dates and mixed
+//! units are no numbers. A table that compares before and after in a unit per
+//! row is read as the change of each row ([`changes`]), and one that would
+//! lose most of its columns of numbers makes no chart.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, iter};
 
 use stencil_markdown::{Cell, Inline, plain};
+use xutf::Text as _;
 
 /// The fewest rows worth a chart.
 const MIN_ROWS: usize = 3;
@@ -14,6 +17,11 @@ const MIN_ROWS: usize = 3;
 const MAX_BARS: usize = 24;
 /// The most points a line is drawn through.
 const MAX_POINTS: usize = 200;
+/// The widest cell, in terminal cells, read as a number with a remark; a
+/// wider one is prose.
+const MAX_REMARK: usize = 32;
+/// The widest cell shown with its note in parentheses.
+const MAX_NOTED: usize = 20;
 
 /// What a table's chart shows.
 #[derive(Debug, PartialEq)]
@@ -56,7 +64,7 @@ impl Measure {
 pub struct Number {
 	/// Its value in its kind's base unit (seconds, bytes).
 	pub value: f64,
-	/// The cell's figure, a trailing note in parentheses left out.
+	/// The cell's own text, a long note in parentheses left out.
 	pub text:  String,
 	/// Its unit.
 	pub unit:  Unit,
@@ -72,6 +80,55 @@ pub struct Unit {
 	pub scale: f64,
 	/// It as written.
 	pub text:  String,
+}
+
+impl Number {
+	/// A change of `value` percent.
+	fn percent(value: f64) -> Self {
+		let decimals = usize::from(value.abs() < 10.0);
+		let size = format!("{:.decimals$}", value.abs());
+		let sign = match value {
+			_ if size.trim_matches(['0', '.']).is_empty() => "",
+			v if v < 0.0 => "−",
+			_ => "+",
+		};
+		let unit = Unit { kind: Cow::Borrowed("%"), scale: 1.0, text: "%".to_owned() };
+		Self { value, text: format!("{sign}{size}%"), unit }
+	}
+
+	/// It in the unit that `second`, written after it, gives for both:
+	/// `93 / 250 GiB`, and in a `range` also `1–2k`.
+	fn sharing(mut self, second: &Self, range: bool) -> Self {
+		let unit = &second.unit;
+		if !self.unit.text.is_empty() || unit.text.is_empty() || unit.is_word() {
+			return self;
+		}
+		let value = self.value * unit.scale;
+		if unit.kind.is_empty() || unit.kind == self.unit.kind {
+			// `900–1.2k` starts at 900.
+			if range && value < second.value {
+				self.value = value;
+				self.unit.scale = unit.scale;
+				self.unit.text.clone_from(&unit.text);
+			}
+		} else if self.unit.kind.is_empty() {
+			self.value = value;
+			self.unit = unit.clone();
+		}
+		self
+	}
+}
+
+impl Unit {
+	/// The unit of a bare count.
+	const fn bare() -> Self {
+		Self { kind: Cow::Borrowed(""), scale: 1.0, text: String::new() }
+	}
+
+	/// Whether it is no unit [`unit`] knows, only the word after the number.
+	fn is_word(&self) -> bool {
+		matches!(&self.kind, Cow::Owned(kind) if *kind == self.text)
+	}
 }
 
 /// The plan of the table `head` over `rows`; `None` when its numbers make no
@@ -136,15 +193,49 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 		"key",
 		"",
 	]);
-	let mut measures: Vec<Measure> = headers
-		.iter()
-		.enumerate()
-		.skip(at + 1)
-		.filter_map(|(column, name)| measure(name, &grid, column))
-		.filter(|m| !(mixed && sequence.is_none() && m.kind.is_empty()))
-		.collect();
-	if measures.is_empty() {
+	let mut lost = 0;
+	let mut found: Vec<(usize, Measure)> = Vec::new();
+	for (column, name) in headers.iter().enumerate().skip(at + 1) {
+		match read(name, &grid, column) {
+			Column::Measure(m) if mixed && sequence.is_none() && m.kind.is_empty() => {},
+			Column::Measure(m) => found.push((column, m)),
+			Column::Lost => lost += 1,
+			Column::Other => {},
+		}
+	}
+	let drawn = |found: &[(usize, Measure)], column| found.iter().any(|(c, _)| *c == column);
+	if sequence.is_none()
+		&& let Some((before, after)) = compared(&headers, at + 1)
+		&& !(drawn(&found, before) && drawn(&found, after))
+	{
+		let written = found
+			.iter()
+			.any(|(c, m)| m.kind == "%" && is_any(first_word(&headers[*c]), CHANGE));
+		let change = if written {
+			None
+		} else {
+			changes(&headers, &grid, before, after)
+		};
+		if written || change.is_some() {
+			lost = 0;
+			found.retain(|(c, _)| *c != before && *c != after);
+			found.splice(0..0, change.map(|m| (before, m)));
+		}
+	}
+	// What is left of a table that loses most of its numbers misleads.
+	if found.is_empty() || lost > found.len() {
 		return None;
+	}
+	let mut measures: Vec<Measure> = found.into_iter().map(|(_, m)| m).collect();
+	// A category without a number has no bar; a date keeps its place.
+	if sequence.is_none() {
+		let filled: Vec<bool> = (0..labels.len())
+			.map(|row| measures.iter().any(|m| m.values[row].is_some()))
+			.collect();
+		keep(&mut labels, &filled);
+		for m in &mut measures {
+			keep(&mut m.values, &filled);
+		}
 	}
 	// Newest first in the table reads left to right in the chart.
 	if sequence == Some(Direction::Down) {
@@ -156,20 +247,63 @@ pub fn plan(head: &[Vec<Inline<'_>>], rows: &[Vec<Cell<'_>>]) -> Option<Plan> {
 	Some(Plan { axis: axis.clone(), labels, ordered: sequence.is_some(), measures })
 }
 
-/// Column `column` of `grid` as a measure named `name`.
-fn measure(name: &str, grid: &[Vec<Cow<'_, str>>], column: usize) -> Option<Measure> {
+/// Keeps the items of `rows` whose flag in `kept` is set.
+fn keep<T>(rows: &mut Vec<T>, kept: &[bool]) {
+	let mut flags = kept.iter();
+	rows.retain(|_| flags.next().is_some_and(|k| *k));
+}
+
+/// What a column of a table holds.
+enum Column {
+	/// Numbers that compare.
+	Measure(Measure),
+	/// Mostly numbers, but not all of them or not of one kind.
+	Lost,
+	/// Something else, or numbers with nothing to show.
+	Other,
+}
+
+/// Reads column `column` of `grid`, headed `name`.
+fn read(name: &str, grid: &[Vec<Cow<'_, str>>], column: usize) -> Column {
 	if names_ids(name) || is_any(name, &["year", "step", "version"]) {
-		return None;
+		return Column::Other;
 	}
-	let mut values = Vec::with_capacity(grid.len());
-	for row in grid {
-		let cell = row.get(column).map_or("", |c| c.trim());
-		values.push(if is_blank(cell) {
-			None
+	let (mut values, unread) = readings(name, grid, column);
+	let found = values.iter().flatten().count();
+	if unread > 0 {
+		return if found >= unread {
+			Column::Lost
 		} else {
-			Some(number(cell)?)
-		});
+			Column::Other
+		};
 	}
+	let Some(kind) = common_kind(&values) else {
+		return Column::Lost;
+	};
+	if kind.is_empty() {
+		for n in values.iter_mut().flatten().filter(|n| n.unit.is_word()) {
+			n.unit = Unit::bare();
+		}
+	}
+	measure(name.to_owned(), kind, values).map_or(Column::Other, Column::Measure)
+}
+
+/// The numbers in column `column` of `grid`, in the unit its header `name`
+/// gives when they have none, and how many filled cells hold no number.
+fn readings(name: &str, grid: &[Vec<Cow<'_, str>>], column: usize) -> (Vec<Option<Number>>, usize) {
+	let mut unread = 0;
+	let mut values: Vec<Option<Number>> = grid
+		.iter()
+		.map(|row| {
+			let cell = row.get(column).map_or("", |c| c.trim());
+			if is_blank(cell) {
+				return None;
+			}
+			let n = reading(cell);
+			unread += usize::from(n.is_none());
+			n
+		})
+		.collect();
 	// `Latency (ms)` over bare numbers.
 	if let Some(unit) = header_unit(name) {
 		for n in values
@@ -181,32 +315,163 @@ fn measure(name: &str, grid: &[Vec<Cow<'_, str>>], column: usize) -> Option<Meas
 			n.unit = unit.clone();
 		}
 	}
+	(values, unread)
+}
+
+/// The kind all of `values` are of; `None` when they don't compare. A bare
+/// zero is zero of any unit, and a word only some of them carry (`9.4
+/// inverted` among bare numbers) is a remark.
+fn common_kind(values: &[Option<Number>]) -> Option<String> {
+	let units = || {
+		values
+			.iter()
+			.flatten()
+			.filter(|n| n.value != 0.0 || !n.unit.kind.is_empty())
+			.map(|n| &n.unit)
+	};
+	let Some(unit) = units().find(|u| !u.kind.is_empty()) else {
+		return Some(String::new());
+	};
+	if units().all(|u| u.kind == unit.kind) {
+		return Some(unit.kind.clone().into_owned());
+	}
+	(unit.is_word() && units().all(|u| u.kind.is_empty() || u.kind == unit.kind)).then(String::new)
+}
+
+/// `values` of `kind` as a measure; `None` when too few rows have one or all
+/// are the same.
+fn measure(name: String, kind: String, values: Vec<Option<Number>>) -> Option<Measure> {
 	let found = values.iter().flatten().count();
-	// A bare zero is zero of any unit.
-	let kind = values
-		.iter()
-		.flatten()
-		.find(|n| n.value != 0.0)?
-		.unit
-		.kind
-		.clone()
-		.into_owned();
-	let one_kind = values
-		.iter()
-		.flatten()
-		.all(|n| n.unit.kind == kind || n.value == 0.0 && n.unit.kind.is_empty());
 	let first = values.iter().flatten().next()?.value;
 	let differs = values.iter().flatten().any(|n| n.value != first);
-	(found >= MIN_ROWS && (values.len() - found) * 3 <= values.len() && one_kind && differs)
-		.then(|| Measure { name: name.to_owned(), kind, values })
+	(found >= MIN_ROWS && (values.len() - found) * 3 <= values.len() && differs).then_some(Measure {
+		name,
+		kind,
+		values,
+	})
+}
+
+/// First words of headers over a change.
+const CHANGE: &[&str] = &["change", "delta", "Δ", "diff", "difference"];
+
+/// The columns from `start` on that hold each row's value before and after,
+/// when there is one of each.
+fn compared(headers: &[String], start: usize) -> Option<(usize, usize)> {
+	let only = |words: &[&str]| {
+		let mut columns = (start..headers.len()).filter(|&c| is_any(first_word(&headers[c]), words));
+		columns.next().filter(|_| columns.next().is_none())
+	};
+	Some((
+		only(&["before", "baseline", "base", "old", "previous", "prev", "main"])?,
+		only(&["after", "new", "now", "current", "branch"])?,
+	))
+}
+
+/// How much each row changes from column `before` to column `after`, in
+/// percent of the first.
+fn changes(
+	headers: &[String],
+	grid: &[Vec<Cow<'_, str>>],
+	before: usize,
+	after: usize,
+) -> Option<Measure> {
+	let (from, _) = readings(&headers[before], grid, before);
+	let (to, _) = readings(&headers[after], grid, after);
+	let values = iter::zip(from, to)
+		.map(|(from, to)| {
+			let (from, to) = (from?, to?);
+			let compare = from.unit.kind == to.unit.kind || to.value == 0.0 && to.unit.kind.is_empty();
+			(compare && from.value != 0.0)
+				.then(|| Number::percent((to.value - from.value) / from.value.abs() * 100.0))
+		})
+		.collect();
+	measure(format!("{} → {}", headers[before], headers[after]), "%".to_owned(), values)
+}
+
+/// The number `cell` leads with, shown as the cell writes it: `69 s cold`,
+/// `9.3 / 10`, `7.5–8.0`, `9.4 (inverted)`.
+fn reading(cell: &str) -> Option<Number> {
+	let figure = without_note(cell);
+	let mut n = match number(figure) {
+		Some(n) => n,
+		None if figure.visible_width() > MAX_REMARK => return None,
+		None => remarked(figure)?,
+	};
+	let text = if cell.visible_width() <= MAX_NOTED {
+		cell
+	} else {
+		figure
+	};
+	text.clone_into(&mut n.text);
+	Some(n)
+}
+
+/// The first number of `text`, which goes on after it with a second number or
+/// a remark. `None` where the first number isn't the cell's value: in a date,
+/// a rate (`$3/mo`), `10+`, `5 → 3`, or thousands grouped by spaces.
+fn remarked(text: &str) -> Option<Number> {
+	let (first, tail) = lead(text)?;
+	let after = tail.trim_start();
+	let spaced = after.len() < tail.len();
+	let mark = after.chars().next()?;
+	let rest = &after[mark.len_utf8()..];
+	let (range, rest) = match mark {
+		// `12 ms -3%`: a signed number remarks on the first.
+		'+' | '-' | '−' if spaced && rest.starts_with(|c: char| c.is_ascii_digit()) => {
+			return Some(first);
+		},
+		'-' if rest.starts_with('>') => return None,
+		'-' | '−' | '–' | '—' => (true, rest),
+		'/' | '+' | '±' => (false, rest),
+		'→' | '=' | '0'..='9' => return None,
+		',' | ';' => return rest.starts_with(char::is_whitespace).then_some(first),
+		_ if !spaced && mark != '(' => return None,
+		_ => match after.split_once(char::is_whitespace) {
+			Some(("of", rest)) => (false, rest),
+			Some(("to", rest)) => (true, rest),
+			Some(("per", _)) => return None,
+			_ => return Some(first),
+		},
+	};
+	let Some((second, tail)) = lead(rest.trim_start()) else {
+		// `5 – cold`.
+		return (range && spaced).then_some(first);
+	};
+	if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+		return None;
+	}
+	let first = first.sharing(&second, range);
+	(!range || first.unit.kind == second.unit.kind && first.value < second.value).then_some(first)
+}
+
+/// The longest number `text` starts with that ends where a word or a figure
+/// can, and what follows it.
+fn lead(text: &str) -> Option<(Number, &str)> {
+	let ends = text
+		.char_indices()
+		.filter(|&(at, c)| {
+			at > 0
+				&& (c.is_whitespace()
+					|| matches!(c, '/' | '+' | '±' | '-' | '−' | '–' | '—' | ',' | ';' | '('))
+		})
+		.map(|(at, _)| at);
+	iter::once(text.len()).chain(ends.rev()).find_map(|end| {
+		let figure = text[..end].trim_end();
+		Some((number(figure)?, &text[figure.len()..]))
+	})
+}
+
+/// `cell` without a note in parentheses at its end.
+fn without_note(cell: &str) -> &str {
+	match cell.split_once('(') {
+		Some((figure, note)) if note.ends_with(')') => figure.trim_end(),
+		_ => cell.trim(),
+	}
 }
 
 /// The number the whole of `cell` writes, a note in parentheses after it aside.
 fn number(cell: &str) -> Option<Number> {
-	let text = match cell.split_once('(') {
-		Some((figure, note)) if note.ends_with(')') => figure.trim_end(),
-		_ => cell.trim(),
-	};
+	let text = without_note(cell);
 	if let Some((value, unit)) = quantity(text) {
 		return Some(Number { value, text: text.to_owned(), unit });
 	}
@@ -236,14 +501,14 @@ fn quantity(text: &str) -> Option<(f64, Unit)> {
 	let (magnitude, rest) = digits(text)?;
 	let word = rest.trim();
 	let mut unit = if word.is_empty() {
-		Unit { kind: Cow::Borrowed(""), scale: 1.0, text: String::new() }
+		Unit::bare()
 	} else {
 		unit(word)?
 	};
 	if let Some(sign) = currency {
 		unit.scale = match word {
 			"" => 1.0,
-			"B" | "bn" => 1e9,
+			"B" => 1e9,
 			_ if unit.kind.is_empty() => unit.scale,
 			_ => return None,
 		};
@@ -291,18 +556,25 @@ fn digits(text: &str) -> Option<(f64, &str)> {
 	plain.parse().ok().map(|n| (n, rest))
 }
 
-/// The unit `word` names; any other single word is a unit of its own.
+/// The unit `word` names; any other single word is a unit of its own, but for
+/// a verdict (`8.3 P`), which is none, and a word that joins two numbers.
 fn unit(word: &str) -> Option<Unit> {
+	if is_any(word, &["of", "to", "per", "vs", "and", "or", "/"]) {
+		return None;
+	}
+	if matches!(word, "P" | "F") || is_any(word, &["pass", "passed", "fail", "failed", "ok"]) {
+		return Some(Unit::bare());
+	}
 	let (kind, scale) = match word {
 		"%" => ("%", 1.0),
 		"x" | "X" | "×" => ("×", 1.0),
 		"ns" => ("time", 1e-9),
 		"us" | "µs" | "μs" => ("time", 1e-6),
 		"ms" => ("time", 1e-3),
-		"s" | "sec" | "secs" | "seconds" => ("time", 1.0),
-		"m" | "min" | "mins" | "minutes" => ("time", 60.0),
-		"h" | "hr" | "hrs" | "hours" => ("time", 3_600.0),
-		"d" | "days" => ("time", 86_400.0),
+		"s" | "sec" | "secs" | "second" | "seconds" => ("time", 1.0),
+		"m" | "min" | "mins" | "minute" | "minutes" => ("time", 60.0),
+		"h" | "hr" | "hrs" | "hour" | "hours" => ("time", 3_600.0),
+		"d" | "day" | "days" => ("time", 86_400.0),
 		"B" | "bytes" => ("bytes", 1.0),
 		"KB" | "kB" => ("bytes", 1e3),
 		"MB" => ("bytes", 1e6),
@@ -312,8 +584,9 @@ fn unit(word: &str) -> Option<Unit> {
 		"MiB" => ("bytes", 1_048_576.0),
 		"GiB" => ("bytes", 1_073_741_824.0),
 		"TiB" => ("bytes", 1_099_511_627_776.0),
-		"k" | "K" => ("", 1e3),
-		"M" => ("", 1e6),
+		"k" | "K" | "thousand" => ("", 1e3),
+		"M" | "million" => ("", 1e6),
+		"bn" | "billion" => ("", 1e9),
 		_ => {
 			let names = word.chars().count() <= 12
 				&& word.starts_with(|c: char| c.is_alphabetic() || matches!(c, '/' | '°'))
@@ -482,6 +755,11 @@ fn names_ids(name: &str) -> bool {
 			"id", "ids", "port", "pid", "line", "pr", "issue", "commit", "row", "priority", "status",
 			"code", "seed", "page", "phone",
 		])
+}
+
+/// The first word of header `name`.
+fn first_word(name: &str) -> &str {
+	name.split_whitespace().next().unwrap_or_default()
 }
 
 /// Whether `text` is one of `words`, whatever its case.
