@@ -17,11 +17,10 @@ use stencil_markdown::{Block, Definitions, Math, Options, parse_with};
 mod plan;
 mod svg;
 
-/// The reply `text` with a chart under each top-level table that has one,
-/// drawn for a phone's screen in a `narrow` pane. The last block of a `live`
-/// text may still grow, so it gets none yet; nor does a table the agent drew
-/// a picture under itself.
-pub fn with_charts(text: &str, live: bool, narrow: bool) -> Cow<'_, str> {
+/// The reply `text` with a chart under each top-level table that has one.
+/// The last block of a `live` text may still grow, so it gets none yet; nor
+/// does a table the agent drew a picture under itself.
+pub fn with_charts(text: &str, live: bool) -> Cow<'_, str> {
 	if !text.contains('|') {
 		return Cow::Borrowed(text);
 	}
@@ -37,7 +36,7 @@ pub fn with_charts(text: &str, live: bool, narrow: bool) -> Cow<'_, str> {
 		if next.map_or(live, draws) {
 			continue;
 		}
-		let Some(plan) = planned(&text[chunk.clone()], &options) else {
+		let Some(chart) = chart(&text[chunk.clone()], &options) else {
 			continue;
 		};
 		out.push_str(&text[copied..chunk.end]);
@@ -46,11 +45,9 @@ pub fn with_charts(text: &str, live: bool, narrow: bool) -> Cow<'_, str> {
 		for _ in out.len() - out.trim_end_matches('\n').len()..2 {
 			out.push('\n');
 		}
-		for drawing in svg::draw(&plan, narrow) {
-			out.push_str("```svg\n");
-			out.push_str(&drawing);
-			out.push_str("\n```\n\n");
-		}
+		out.push_str("```svg\n");
+		out.push_str(&chart);
+		out.push_str("\n```\n\n");
 	}
 	if copied == 0 {
 		return Cow::Borrowed(text);
@@ -68,8 +65,8 @@ fn draws(source: &str) -> bool {
 		})
 }
 
-/// What to draw of the table the block chunk `source` ends with.
-fn planned(source: &str, options: &Options) -> Option<plan::Plan> {
+/// The chart of the table the block chunk `source` ends with.
+fn chart(source: &str, options: &Options) -> Option<String> {
 	if !source.contains('|') {
 		return None;
 	}
@@ -77,7 +74,7 @@ fn planned(source: &str, options: &Options) -> Option<plan::Plan> {
 	let Some(Block::Table { head, rows, .. }) = document.blocks.last() else {
 		return None;
 	};
-	plan::plan(head, rows)
+	plan::plan(head, rows).map(|plan| svg::draw(&plan))
 }
 
 #[cfg(test)]

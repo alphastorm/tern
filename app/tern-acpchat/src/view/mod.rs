@@ -5,7 +5,7 @@
 //! [`transcript::entry`]):
 //!
 //! ```text
-//! let cx = Context { cwd: &cwd, now: now_ms(), terminal: &lookup, name, version, logo, narrow };
+//! let cx = Context { cwd: &cwd, now: now_ms(), terminal: &lookup, name, version, logo };
 //! let view = View::new().main(main.nodes(&transcript, &cx)).dock(…);
 //! ```
 //!
@@ -94,8 +94,6 @@ pub struct Context<'a> {
 	pub version:  &'a str,
 	/// The welcome logo's blob id.
 	pub logo:     Option<&'a str>,
-	/// The pane is as narrow as on a phone.
-	pub narrow:   bool,
 }
 
 /// The `main` region's nodes, cached per entry revision.
@@ -115,8 +113,6 @@ pub struct Main {
 	root:       Option<Node<Msg>>,
 	/// The name, version and logo the welcome card was built with.
 	welcome:    Option<(String, String, Option<String>)>,
-	/// The turns' charts were drawn for a narrow pane.
-	narrow:     bool,
 	/// Entries built by the last [`Main::nodes`].
 	#[cfg(test)]
 	rebuilt:    usize,
@@ -192,9 +188,8 @@ impl Main {
 
 	/// The `main` root: a `col` of every entry's blocks, keyed from `e<id>`.
 	/// Entries whose revision didn't move reuse their last blocks, the
-	/// welcome card while the agent's name, version and logo stay, turns while
-	/// the pane stays narrow or wide; when no entry moved, the last root is
-	/// returned as is.
+	/// welcome card while the agent's name, version and logo stay; when no
+	/// entry moved, the last root is returned as is.
 	pub fn nodes(&mut self, transcript: &Transcript, cx: &Context<'_>) -> Node<Msg> {
 		self.nodes_with_child(transcript, None, cx)
 	}
@@ -216,11 +211,8 @@ impl Main {
 			self.welcome =
 				Some((cx.name.to_owned(), cx.version.to_owned(), cx.logo.map(str::to_owned)));
 		}
-		let resized = std::mem::replace(&mut self.narrow, cx.narrow) != cx.narrow;
 		let stale = |item: &Item, rev: u64| {
-			rev != item.rev
-				|| (relabelled && matches!(item.entry, Entry::Welcome))
-				|| (resized && matches!(item.entry, Entry::Turn(_)))
+			rev != item.rev || (relabelled && matches!(item.entry, Entry::Welcome))
 		};
 		let items = transcript.items();
 		let same = self.built.len() == items.len()
@@ -560,7 +552,6 @@ mod tests {
 			name:     "Antigravity",
 			version:  "",
 			logo:     None,
-			narrow:   false,
 		}
 	}
 
@@ -819,7 +810,6 @@ mod tests {
 			name:     "Agent",
 			version:  "",
 			logo:     None,
-			narrow:   false,
 		};
 		let mut main = Main::new();
 		let entries = main.nodes(&t, &cx).child_nodes().len();
@@ -838,45 +828,5 @@ mod tests {
 			assert_eq!(main.rebuilt, 1, "a streamed chunk rebuilds only the live turn");
 			assert_eq!(root.child_nodes().len(), entries);
 		}
-	}
-
-	#[test]
-	fn a_pane_that_gets_narrow_draws_its_charts_again() {
-		let mut t = Transcript::new();
-		t.submit("compare", 0, 1_000);
-		let table = "| Model | Cost |\n|---|---|\n| a | $3 |\n| b | $5 |\n| c | $9 |\n";
-		let chunk: acp::SessionUpdate = serde_json::from_value(json!({
-			"sessionUpdate": "agent_message_chunk",
-			"content": {"type": "text", "text": table},
-		}))
-		.expect("an agent chunk");
-		t.apply(chunk, 1_100, &mut |_, _| None);
-		t.end_turn(End::Response(json!({"stopReason": "end_turn"})), 1_200);
-		let lookup = |_: &str| None;
-		let mut main = Main::new();
-		let mut drawn = |narrow: bool| {
-			let cx = Context {
-				cwd: Path::new("/work/app"),
-				now: 2_000,
-				terminal: &lookup,
-				name: "Agent",
-				version: "",
-				logo: None,
-				narrow,
-			};
-			let root = main.nodes(&t, &cx);
-			let text = prose(&root)
-				.into_iter()
-				.find(|(_, text)| text.contains("```svg"))
-				.map(|(_, text)| text.to_owned())
-				.expect("a chart");
-			(text, main.rebuilt)
-		};
-		let (wide, _) = drawn(false);
-		let (phone, rebuilt) = drawn(true);
-		assert_ne!(wide, phone);
-		assert_eq!(rebuilt, 1, "only the turn is drawn for a width");
-		assert_eq!(drawn(true), (phone, 0));
-		assert_eq!(drawn(false), (wide, 1));
 	}
 }

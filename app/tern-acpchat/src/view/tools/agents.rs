@@ -1806,7 +1806,6 @@ mod tests {
 			name:     "Antigravity",
 			version:  "",
 			logo:     None,
-			narrow:   false,
 		};
 		let child = t.observed().next().expect("the subagent");
 		Main::child(child).child_nodes(child, &cx)

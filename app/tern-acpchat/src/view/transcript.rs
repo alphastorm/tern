@@ -299,7 +299,7 @@ fn turn(
 			Block::Text(text, _) => {
 				// Only the turn's last block is still being written.
 				let live = live && i == turn.blocks.len();
-				let mut md = ui::md(with_charts(text, live, cx.narrow)).key(block_key);
+				let mut md = ui::md(with_charts(text, live)).key(block_key);
 				if live {
 					md = md.stream(true);
 				}

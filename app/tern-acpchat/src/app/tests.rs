@@ -916,27 +916,6 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 	assert_eq!(shown(&chat), [2, 3, 4, 6]);
 }
 
-#[test]
-fn a_phone_that_opens_the_chat_makes_it_narrow() {
-	let mut chat = Chat::agy();
-	let mut before = false;
-	for (cols, narrow) in [(110, false), (48, true), (52, true), (110, false)] {
-		let event = json!({"ev": "resize", "cols": cols, "visible": true});
-		let bytes = format!("\x1b_tsp;e;{event}\x1b\\").into_bytes();
-		chat.input.send(bytes).expect("the terminal");
-		chat
-			.ui
-			.tern
-			.next(Some(Duration::ZERO))
-			.expect("reading the terminal");
-		chat.app.screen.dirty = false;
-		chat.app.poll(&mut chat.ui);
-		assert_eq!(chat.app.screen.narrow, narrow, "{cols} columns");
-		assert_eq!(chat.app.screen.dirty, narrow != before, "drawn again at {cols} columns");
-		before = narrow;
-	}
-}
-
 /// The reply that opens a TSP session.
 const HELLO: &[u8] = b"\x1b_tsp;r;{\"r\":\"hello\",\"v\":1,\"credits\":2}\x1b\\";
 

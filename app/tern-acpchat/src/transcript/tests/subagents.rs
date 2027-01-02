@@ -1218,7 +1218,6 @@ fn native_children_share_neither_tool_ids_nor_folds_and_keep_their_own_message_o
 		name:     "Agent",
 		version:  "",
 		logo:     None,
-		narrow:   false,
 	};
 	let mut main = Main::child(t.observed().next().unwrap());
 	let show =
@@ -1302,7 +1301,6 @@ fn a_childs_thoughts_are_sections_like_the_main_chats() {
 		name:     "Agent",
 		version:  "",
 		logo:     None,
-		narrow:   false,
 	};
 	let mut main = Main::child(t.observed().next().unwrap());
 	let mut parts = |t: &Transcript| -> Vec<Value> {

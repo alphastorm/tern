@@ -28,20 +28,7 @@ pub(super) fn placeholder(title: Option<&str>, agent: &str) -> ui::Text {
 	}
 }
 
-/// A pane with fewer columns is narrow: a phone has about 50.
-const NARROW: u32 = 72;
-
 impl App {
-	/// Takes the width the pane has now, in `columns`: it changes when a phone
-	/// opens the chat.
-	pub(super) fn fit(&mut self, columns: u32) {
-		let narrow = (1..NARROW).contains(&columns);
-		if narrow != self.screen.narrow {
-			self.screen.narrow = narrow;
-			self.screen.dirty = true;
-		}
-	}
-
 	/// The active model's name, when the session reports one.
 	pub(super) fn active_model(&self) -> Option<&str> {
 		match select_of(&self.transcript.session.config, &acp::SessionConfigOptionCategory::Model) {
@@ -116,7 +103,6 @@ impl App {
 			name: &self.launch.agent.name,
 			version: &version,
 			logo: self.screen.logo.as_ref().map(|(_, id)| id.as_str()),
-			narrow: self.screen.narrow,
 		};
 		let main = match (child, &mut self.screen.child) {
 			(Some(child), Some((_, cache))) => cache.child_nodes(child, &cx),
