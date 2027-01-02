@@ -405,12 +405,13 @@ const CHAT_NOTE: &str =
 	 about 1 px, at most 1000 wide). Its colors are only currentColor and var(--fg), var(--muted), \
 	 var(--border), var(--surface), var(--accent), var(--success), var(--warning), var(--error) \
 	 and var(--c1) to var(--c6). No background, scripts or foreignObject.
-- Blocks from `:::name Title` to `:::` with Markdown inside (an outer block takes more colons than \
-	 the ones in it): `note`, `tip`, `important`, `warning`, `caution` and `insight` for the few \
-	 things a reader must not miss; `details` folds long evidence; `tabs` holds `tab Label` \
-	 blocks, `columns` holds `column Title` blocks, `cards` holds `card Title` blocks; `steps` is \
-	 a list whose items start with ✓, ✗ or ○; `stats` is a list of `value · label` or `before → \
-	 after · label`; `tree` is a nested list of files.
+- Blocks from `:::name Title` to a line of as many colons, with Markdown inside (an outer block \
+	 takes more colons than the ones in it, `::::tabs` to `::::`): `note`, `tip`, `important`, \
+	 `warning`, `caution` and `insight` for the few things a reader must not miss; `details` folds \
+	 long evidence; `tabs` holds `tab Label` blocks, `columns` holds `column Title` blocks, \
+	 `cards` holds `card Title` blocks; `steps` is a list whose items start with ✓, ✗ or ○; \
+	 `stats` is a list of `value · label` or `before → after · label`; `tree` is a nested list of \
+	 files.
 - Code as `path:line`, a change as a ```diff block with the path after the word diff, math as \
 	 LaTeX in $ or $$.
 Short answers stay plain prose.";
