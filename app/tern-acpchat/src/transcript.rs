@@ -669,6 +669,7 @@ impl Transcript {
 		self.reset(keep);
 		self.session.title = None;
 		self.session.usage = None;
+		self.session.compacts_at = None;
 		self.session.cost = None;
 		if keep == 0 {
 			self.push(Entry::Welcome);

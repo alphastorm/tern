@@ -3,7 +3,9 @@
 
 use std::{path::Path, time::Duration};
 
+use flume::Receiver;
 use prost::Message;
+use stencil_thread::{Builder, Qos, Wake};
 
 use super::{history, uuid};
 
@@ -32,14 +34,30 @@ struct Context {
 	max_tokens: u64,
 }
 
-/// The tokens at which agy compacts conversation `session`: its server's
-/// default, or the user's `AGY_CLI_AUTO_COMPACT_OVERRIDE`. agy keeps it with
-/// each request, written just after the request's `usage_update`.
-pub fn compacts_at(home: &Path, session: &str) -> Option<u64> {
+/// Reads the tokens at which agy compacts conversation `session` on a worker,
+/// which sends nothing if agy has no request of it yet.
+pub fn read(home: &Path, session: &str, wake: Wake) -> Option<Receiver<u64>> {
 	if !uuid(session) {
 		return None;
 	}
-	let conn = history::open(home, session, Duration::from_millis(50)).ok()?;
+	let (home, session) = (home.to_owned(), session.to_owned());
+	let (tx, limit) = flume::bounded(1);
+	Builder::new("acp-agy-limit", Qos::User)
+		.spawn(move || {
+			if let Some(tokens) = compacts_at(&home, &session) {
+				let _ = tx.send(tokens);
+				wake.wake();
+			}
+		})
+		.ok()?;
+	Some(limit)
+}
+
+/// The tokens at which agy compacts conversation `session`: its server's
+/// default, or the user's `AGY_CLI_AUTO_COMPACT_OVERRIDE`. agy keeps it with
+/// each request.
+fn compacts_at(home: &Path, session: &str) -> Option<u64> {
+	let conn = history::open(home, session, Duration::from_secs(1)).ok()?;
 	let request = conn
 		.query_row("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1", [], |row| {
 			Ok(Request::decode(row.get_ref(0)?.as_blob()?))

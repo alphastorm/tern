@@ -1345,6 +1345,16 @@ impl Chat {
 		facts
 	}
 
+	/// Takes events until agy's store was asked for its limit.
+	fn read_limit(&mut self) {
+		let deadline = Instant::now() + Duration::from_secs(20);
+		while self.app.session.limit.is_some() {
+			assert!(Instant::now() < deadline, "agy's store wasn't read");
+			self.app.poll(&mut self.ui);
+			std::thread::sleep(Duration::from_millis(1));
+		}
+	}
+
 	/// The context line: its marks, its levels and its tooltip.
 	fn context_line(&self) -> [Value; 3] {
 		fn find(nodes: &[Node<Msg>]) -> Option<[Value; 3]> {
@@ -2963,14 +2973,20 @@ fn the_context_line_marks_where_antigravity_compacts() {
 	let open = |mut chat: Chat| {
 		chat.app.home = Some(home.path().to_owned());
 		chat.app.session.id = Some(acp::SessionId::new(SESSION));
+		chat.submit("Hi", Delivery::Interrupt);
 		chat.update_in(SESSION, usage(1_000_000));
+		chat.read_limit();
 		chat
 	};
+	let end_turn = |chat: &mut Chat| {
+		chat.answer(Some("Hi"), Ok(json!({"stopReason": "end_turn"})));
+		chat.read_limit();
+	};
 	let mut chat = open(Chat::agy());
-	assert_eq!(chat.context_line()[..2], plain, "before its first request");
+	assert_eq!(chat.context_line()[..2], plain, "agy stores a request after its usage");
 
 	request(home.path(), 500_000);
-	chat.update_in(SESSION, usage(1_000_000));
+	end_turn(&mut chat);
 	let [marks, levels, title] = chat.context_line();
 	let mark = stencil_i18n::tr!("view_dock.compacts_at", percent = 50, total = "500K");
 	assert_eq!(marks, json!([{"at": 0.5, "icon": "context.compaction", "title": mark}]));
@@ -2981,9 +2997,46 @@ fn the_context_line_marks_where_antigravity_compacts() {
 	chat.update_in(SESSION, usage(400_000));
 	assert_eq!(chat.context_line()[..2], plain);
 
+	// A new conversation may have another limit.
+	chat.app.transcript.start_session(0);
+	chat.update_in(SESSION, usage(1_000_000));
+	assert_eq!(chat.context_line()[..2], plain, "before its own first request");
+
 	let mut other = Chat::with(json!({"protocolVersion": 1}));
 	other.app.launch.agent.id = "claude".to_owned();
-	assert_eq!(open(other).context_line()[..2], plain, "another agent's chat");
+	let mut other = open(other);
+	end_turn(&mut other);
+	assert_eq!(other.context_line()[..2], plain, "another agent's chat");
+}
+
+#[test]
+fn a_long_turn_and_a_reopened_chat_have_the_compaction_mark_early() {
+	use crate::agy::limit::tests::{SESSION, request};
+
+	let home = tempfile::tempdir().expect("home");
+	let usage = json!({"sessionUpdate": "usage_update", "used": 300_000, "size": 1_000_000});
+	let marked = |chat: &mut Chat| {
+		chat.read_limit();
+		chat.context_line()[0] != Value::Null
+	};
+	let mut chat = Chat::agy();
+	chat.app.home = Some(home.path().to_owned());
+	chat.app.session.id = Some(acp::SessionId::new(SESSION));
+	chat.submit("Hi", Delivery::Interrupt);
+	chat.update_in(SESSION, usage.clone());
+	assert!(!marked(&mut chat));
+	request(home.path(), 500_000);
+	chat.update_in(SESSION, usage.clone());
+	assert!(marked(&mut chat), "with the second request of its first turn");
+
+	let mut chat =
+		Chat::with(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+	chat.app.launch.agent.id = "agy".to_owned();
+	chat.app.home = Some(home.path().to_owned());
+	chat.app.reopen(acp::SessionId::new(SESSION));
+	chat.update_in(SESSION, usage);
+	chat.reply(|p| matches!(p, Pending::Load(_)), Ok(json!({})));
+	assert!(marked(&mut chat), "as soon as it is open");
 }
 
 /// A plan quota snapshot with the 5-hour and weekly windows used at
