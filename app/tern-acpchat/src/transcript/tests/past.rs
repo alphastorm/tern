@@ -192,21 +192,49 @@ fn lines(t: &Transcript) -> Vec<String> {
 /// without the results of some tools, and with a prompt that got no answer
 /// (`/compact`) run into the next one.
 #[test]
-fn a_reopened_chat_gets_back_what_agys_replay_leaves_out() {
+fn a_prompt_with_characters_that_agys_log_drops_is_still_the_same() {
+	// Two prompts without an answer in between come as one card.
 	let mut t = replay([
-		asked("first"),
-		replied(6, "Done."),
-		asked("/compact"),
-		asked("second"),
-		json!({"sessionUpdate": "tool_call", "toolCallId": "ls", "name": "run_command", "title": "ls",
+		asked("\u{e0b2} ~/work \u{e0b0} make\u{200b} it"),
+		asked("and test it"),
+		replied(2, "Done."),
+	]);
+	t.restore(
+		past(
+			vec![at(0, Kind::Prompt), at(1, Kind::Prompt), at(2, Kind::Reply)],
+			json!([
+				wrote(0, " ~/work  make it"),
+				wrote(1, "and test it"),
+				planned(2, "I run it.", "Done.", json!([])),
+			]),
+		),
+		CHAT,
+	);
+	assert_eq!(lines(&t), [
+		"> \u{e0b2} ~/work \u{e0b0} make\u{200b} it",
+		"> and test it",
+		"(I run it.)",
+		"Done."
+	]);
+}
+
+#[test]
+fn a_reopened_chat_gets_back_what_agys_replay_leaves_out() {
+	let replayed = || {
+		replay([
+			asked("first"),
+			replied(6, "Done."),
+			asked("/compact"),
+			asked("second"),
+			json!({"sessionUpdate": "tool_call", "toolCallId": "ls", "name": "run_command", "title": "ls",
 			"kind": "execute", "status": "completed",
 			"content": [{"type": "content", "content": {"type": "text", "text": "as agy sent it"}}]}),
-		replied(12, "Two."),
-	]);
-	assert_eq!(lines(&t)[2], "> /compactsecond");
+			replied(12, "Two."),
+		])
+	};
 	let steps = json!([{"name": "update_steps",
 		"args": {"steps": [{"title": "a", "status": "done"}, {"title": "b", "status": "pending"}]}}]);
-	let launches = t.restore(
+	let log = || {
 		past(
 			vec![
 				at(0, Kind::Prompt),
@@ -231,7 +259,7 @@ fn a_reopened_chat_gets_back_what_agys_replay_leaves_out() {
 				returned(2, "DONE", "Found it."),
 				returned(3, "DONE", "Created the following subagent: {}"),
 				{"type": "CHECKPOINT", "step_index": 4, "content": "for the model"},
-				planned(5, "", "", steps),
+				planned(5, "", "", steps.clone()),
 				planned(6, "", "Done.", json!([])),
 				wrote(7, "/compact"),
 				{"type": "CHECKPOINT", "step_index": 8, "content": "for the model"},
@@ -240,9 +268,26 @@ fn a_reopened_chat_gets_back_what_agys_replay_leaves_out() {
 				returned(11, "DONE", "as agy logged it"),
 				planned(12, "", "Two.", json!([])),
 			]),
-		),
-		CHAT,
-	);
+		)
+	};
+	let mut t = replayed();
+	let before = lines(&t);
+	assert_eq!(before[2], "> /compactsecond");
+	let mut gap = log();
+	gap.log.retain(|step| step.index() != Some(7));
+	t.restore(gap, CHAT);
+	assert_eq!(lines(&t), before, "the checkpoint has lost its prompt");
+
+	let mut joined = log();
+	joined.log.retain(|step| step.index() != Some(7));
+	let both = joined.log.iter_mut().find(|step| step.index() == Some(9));
+	*both.unwrap() = serde_json::from_value(wrote(9, "/compactsecond")).unwrap();
+	let mut t = replayed();
+	t.restore(joined, CHAT);
+	assert_eq!(lines(&t), before, "a text that fits doesn't stand in for a step");
+
+	let mut t = replayed();
+	let launches = t.restore(log(), CHAT);
 	assert_eq!(lines(&t), [
 		"> first",
 		"(Where is it?)",
