@@ -28,7 +28,9 @@ pub fn with_charts(text: &str, live: bool) -> Cow<'_, str> {
 	let options = Options { recover_svg: true, math: Math::Off, ..Options::default() };
 	let mut out = String::new();
 	let mut copied = 0;
-	let mut chunks = options.chunk_iter(text).peekable();
+	let chunks = options.chunk_iter(text);
+	// A finished reply's last line is complete even without a newline.
+	let mut chunks = if live { chunks } else { chunks.eager() }.peekable();
 	while let Some(chunk) = chunks.next() {
 		let next = chunks.peek().map(|next| &text[next.clone()]);
 		if next.map_or(live, draws) {

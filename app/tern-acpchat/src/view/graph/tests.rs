@@ -341,6 +341,17 @@ fn a_chart_follows_its_table_and_keeps_the_rest() {
 }
 
 #[test]
+fn a_finished_reply_charts_the_table_before_its_unterminated_closing_line() {
+	let closing = "The cheapest model is a.";
+	let text = format!("{TABLE}\n{closing}");
+	assert_eq!(with_charts(&text, true), text);
+	let out = with_charts(&text, false);
+	assert_eq!(drawings(&out).len(), 1);
+	assert!(out.starts_with(&format!("{TABLE}\n```svg\n")));
+	assert!(out.ends_with(&format!("\n```\n\n{closing}")));
+}
+
+#[test]
 fn a_table_still_being_written_waits_for_its_end() {
 	assert!(matches!(with_charts(TABLE, true), Cow::Borrowed(_)));
 	let mut drawn = false;
