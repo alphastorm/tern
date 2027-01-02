@@ -15,6 +15,10 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 #### omp & agent chats
 
 - An Antigravity chat started with `--dangerously-skip-permissions` showed Default, as if it asked for approval: it now says Skips permissions
