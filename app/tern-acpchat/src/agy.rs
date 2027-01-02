@@ -18,6 +18,7 @@ use stencil_thread::{Builder, Qos, Wake};
 
 use crate::{config::select_of, model::ToolStatus};
 
+pub mod history;
 pub(crate) mod quota;
 pub(crate) mod status;
 mod steps;
