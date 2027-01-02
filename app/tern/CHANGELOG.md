@@ -287,6 +287,7 @@ versions (`src/changelog.rs`).
 - `/clear` did not start a new chat in Claude and Codex chats
 - A prompt typed after an agent exited is no longer lost: it waits and is sent once the agent is restarted
 - The name at the top of a new chat had the bottoms of its letters cut off, as in the "g" and "y" of Antigravity and the "p" of omp
+- omp's rewind view could hide the label above a branch, such as "1/2 · current"
 - An omp chat keeps your place in the conversation when it sleeps or wakes, and text typed while it wakes no longer disappears briefly
 - A hibernated chat could be gone, leaving a bare shell prompt, or fail its first wake with "Retained shell is no longer at its prompt" and start in a new shell
 - **Hibernate idle panes** could stop an omp helper or background job that was still working after the chat's last turn failed
