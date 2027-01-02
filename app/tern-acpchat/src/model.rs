@@ -741,9 +741,21 @@ impl Tool {
 			&& self.term.as_ref().is_some_and(|t| !t.ended)
 	}
 
-	/// Re-derives [`Tool::name`] (see [`tool_name`]).
+	/// Re-derives [`Tool::name`] (see [`tool_name`]) and checks command exit status.
 	pub fn resolve(&mut self) {
 		self.name = tool_name(self).into_owned();
+		// Antigravity reports unsuccessful commands as completed with an exit code.
+		if self.name == "bash"
+			&& self.status == ToolStatus::Done
+			&& self
+				.raw_output
+				.as_ref()
+				.and_then(|raw| raw.get("exit_code"))
+				.and_then(Value::as_i64)
+				.is_some_and(|code| code > 0)
+		{
+			self.status = ToolStatus::Error;
+		}
 	}
 
 	/// Whether this call joins a run of reads drawn as one group (omp's

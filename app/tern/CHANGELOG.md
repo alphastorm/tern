@@ -15,6 +15,10 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+#### omp & agent chats
+
+- Antigravity commands with a nonzero exit code now show as failed, including when you reopen the chat
+
 #### Windows
 
 - Files, Git status, themes and plugins did not notice a file edited in place

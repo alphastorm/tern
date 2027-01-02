@@ -877,6 +877,7 @@ mod tests {
 					("role", json!("omp.tool.bash")),
 					("command", json!("ls /nonexistent")),
 					("target", json!("List a missing directory")),
+					("status", json!("error")),
 					("exit", json!(1)),
 				],
 				absent:  vec![],

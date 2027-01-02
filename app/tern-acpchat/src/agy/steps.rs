@@ -196,6 +196,7 @@ fn background_log(text: &str) -> &str {
 fn set_result(tool: &mut Tool, text: &str, error: Option<String>, exit: Option<i64>) {
 	if let Some(code) = exit {
 		tool.raw_output = Some(json!({ "output": text, "exit_code": code }));
+		tool.resolve();
 	}
 	let error = error.filter(|error| !text.contains(error.as_str()));
 	tool.content = [Some(text.to_owned()), error]

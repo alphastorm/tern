@@ -1849,6 +1849,7 @@ mod tests {
 		};
 		let logged = tool(child.child_nodes(), "agy:2");
 		assert_eq!(facts(logged), facts(tool(&main, "call_RC")));
+		assert_eq!(logged.props()["status"], "error");
 		assert_eq!(s(all(logged, "ansi")[0], "text"), Some("sub-ok"));
 		assert_eq!(
 			(logged.props()["exit"].as_i64(), logged.props()["took"].as_i64()),
