@@ -58,6 +58,7 @@ versions (`src/changelog.rs`).
 - Copy an image in an omp chat from the viewer's toolbar or with Copy Image in its context menu, even when the work is folded
 - Click a chat's chip in omp's composer to open that chat, as in a sent message (desktop only; needs an omp version that links its chips)
 - Click the Spotlight total beside "Worked for" to choose among all the results it saved tokens on and open their comparisons (needs an omp version that supports it)
+- The context meter in agent chats shows how often the conversation was compacted (`1M ×2`), as in omp chats
 
 #### Tabs
 
