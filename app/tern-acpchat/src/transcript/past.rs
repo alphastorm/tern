@@ -81,6 +81,7 @@ impl Transcript {
 				Entry::User(_) => asked = Some(index),
 				Entry::Turn(turn) if replayed(turn) => {
 					let Some(at) = rest.iter().position(|record| made(turn, record)) else {
+						asked = None;
 						continue;
 					};
 					let end = rest[at..]
