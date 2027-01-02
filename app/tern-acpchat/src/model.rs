@@ -741,10 +741,12 @@ impl Tool {
 			&& self.term.as_ref().is_some_and(|t| !t.ended)
 	}
 
-	/// Re-derives [`Tool::name`] (see [`tool_name`]) and checks command exit status.
+	/// Re-derives [`Tool::name`] (see [`tool_name`]) and checks command exit
+	/// status.
 	pub fn resolve(&mut self) {
 		self.name = tool_name(self).into_owned();
-		// Antigravity reports unsuccessful commands as completed with an exit code.
+		// Antigravity reports unsuccessful commands as completed with an exit
+		// code.
 		if self.name == "bash"
 			&& self.status == ToolStatus::Done
 			&& self
@@ -816,7 +818,8 @@ pub fn meta_name(meta: Option<&acp::Meta>) -> Option<String> {
 /// - MCP: a given `mcp__…` name; Codex `mcpToolCall` (`_meta.is_mcp_tool_call`
 ///   or `rawInput {server, tool}`) and Antigravity's `call_mcp_tool` (`rawInput
 ///   {ServerName, ToolName}`) → `mcp__<server>__<tool>`; Codex MCP startup
-///   failures (title `mcp__<server>__startup`) keep their title.
+///   failures (title `mcp__<server>__startup`) keep their title. Exa's web
+///   searches use `web_search`.
 /// - Codex items without a name: guardian reviews (`guardian_assessment:` ids)
 ///   → `review`; fuzzy file search (`fuzzyFileSearch.` ids) → `find`; collab
 ///   and legacy subagent items (`receiverThreadIds` / `agentThreadId`) →
@@ -831,7 +834,7 @@ pub fn meta_name(meta: Option<&acp::Meta>) -> Option<String> {
 ///   tool without a shape) is `tool`.
 pub fn tool_name(tool: &Tool) -> Cow<'static, str> {
 	if let Some(mcp) = mcp_name(tool) {
-		return Cow::Owned(mcp);
+		return mcp;
 	}
 	let input = |key: &str| tool.raw_input.as_ref().and_then(|i| i.get(key));
 	if tool.id.starts_with("guardian_assessment:") {
@@ -924,12 +927,26 @@ fn adds_one_file(tool: &Tool) -> bool {
 	matches!((diffs.next(), diffs.next()), (Some(d), None) if d.old_text.is_none())
 }
 
-/// An MCP call's `mcp__server__tool` name.
-fn mcp_name(tool: &Tool) -> Option<String> {
-	if let Some(given) = tool.given.as_deref()
-		&& given.starts_with("mcp__")
-	{
-		return Some(given.to_owned());
+/// An MCP call's display name, usually `mcp__server__tool`.
+fn mcp_name(tool: &Tool) -> Option<Cow<'static, str>> {
+	let literal = |name: &str| {
+		if name.starts_with("mcp__exa__web_search") || name.starts_with("mcp_exa_web_search") {
+			Some(Cow::Borrowed("web_search"))
+		} else {
+			name
+				.starts_with("mcp__")
+				.then(|| Cow::Owned(name.to_owned()))
+		}
+	};
+	let qualified = |server: &str, name: &str| {
+		if server == "exa" && name.starts_with("web_search") {
+			Cow::Borrowed("web_search")
+		} else {
+			Cow::Owned(format!("mcp__{server}__{name}"))
+		}
+	};
+	if let Some(name) = tool.given.as_deref().and_then(literal) {
+		return Some(name);
 	}
 	let input = tool.raw_input.as_ref();
 	let field = |key: &str| input?.get(key)?.as_str().filter(|s| !s.is_empty());
@@ -941,17 +958,18 @@ fn mcp_name(tool: &Tool) -> Option<String> {
 	if let (Some(server), Some(name)) = (field("server"), field("tool"))
 		&& (flagged || input.is_some_and(|i| i.get("arguments").is_some()))
 	{
-		return Some(format!("mcp__{server}__{name}"));
+		return Some(qualified(server, name));
 	}
 	if tool.given.as_deref() == Some("call_mcp_tool")
 		&& let (Some(server), Some(name)) = (field("ServerName"), field("ToolName"))
 	{
-		return Some(format!("mcp__{server}__{name}"));
+		return Some(qualified(server, name));
 	}
 	if flagged && let Some(rest) = tool.title.strip_prefix("mcp.") {
 		let (server, name) = rest.split_once('.')?;
-		return Some(format!("mcp__{server}__{name}"));
+		return Some(qualified(server, name));
 	}
-	(tool.given.is_none() && tool.title.starts_with("mcp__") && !tool.title.contains(' '))
-		.then(|| tool.title.clone())
+	(tool.given.is_none() && !tool.title.contains(' '))
+		.then_some(tool.title.as_str())
+		.and_then(literal)
 }

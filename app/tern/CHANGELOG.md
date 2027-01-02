@@ -18,6 +18,7 @@ versions (`src/changelog.rs`).
 #### omp & agent chats
 
 - Antigravity commands with a nonzero exit code now show as failed, including when you reopen the chat
+- Exa searches show up as web searches with links to their sources
 
 #### Windows
 

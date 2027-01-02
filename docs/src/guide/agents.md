@@ -62,6 +62,7 @@ interface. Settings › Agents › Custom agents adds any command that
 speaks ACP over stdio, and Settings › Agents › MCP servers gives agents in
 Tern's chat more tools. Pi is an exception: `pi-acp` does not connect MCP
 servers to Pi, so Settings › Agents › MCP servers adds no tools to a Pi chat.
+Web searches through Exa's MCP server show linked sources in the chat.
 
 To report a problem with Tern, or suggest something, from the chat where it
 came up, turn on Settings › Agents › MCP servers › Let agents draft feedback

@@ -4,7 +4,7 @@
 use serde_json::Value;
 use tern_sdk::ui::{self, Node, Span};
 
-use super::{Card, Cx, input, input_value, note_text, plain_title, texts, tool_response};
+use super::{Card, Cx, args, input_value, note_text, plain_title, texts, tool_response};
 use crate::{
 	model::{Tool, ToolStatus},
 	msg::Msg,
@@ -58,7 +58,9 @@ pub(super) fn web_search(tool: &Tool, _cx: &Cx<'_>) -> Card {
 	}
 	let response = tool_response(tool);
 	let mut card = Card::new(stencil_i18n::tr!("view_tools_web.web_search"), "query");
-	card.target = input(tool, "query")
+	card.target = args(tool)
+		.and_then(|a| a.get("query")?.as_str())
+		.filter(|q| !q.is_empty())
 		.or_else(|| field("query"))
 		.map(str::to_owned)
 		.or_else(|| {
@@ -98,12 +100,31 @@ pub(super) fn web_search(tool: &Tool, _cx: &Cx<'_>) -> Card {
 		card.inline = true;
 		return card;
 	}
-	let (answer, sources) = match response
+	let (answer, sources) = if let Some(results) = response
 		.and_then(|r| r.get("results"))
 		.and_then(Value::as_array)
 	{
-		Some(results) => structured(results),
-		None => (None, content_sources(tool)),
+		structured(results)
+	} else {
+		let wrapped = || {
+			tool
+				.raw_output
+				.as_ref()
+				.and_then(|out| out.pointer("/result/content")?.as_array())
+				.into_iter()
+				.flatten()
+				.filter_map(|block| block.get("text")?.as_str())
+		};
+		// Exa highlights can contain `Title (url)` lines. The result's own
+		// title and URL take precedence, including in Codex's MCP wrapper.
+		let mut sources = listed_sources(wrapped());
+		if sources.is_empty() {
+			sources = listed_sources(texts(tool));
+		}
+		if sources.is_empty() {
+			sources = content_sources(texts(tool));
+		}
+		(None, sources)
 	};
 	if answer.is_none() && sources.is_empty() {
 		card.inline = true;
@@ -156,8 +177,8 @@ fn structured(results: &[Value]) -> (Option<String>, Vec<Source>) {
 }
 
 /// Sources from the adapter's `Title (url)` content lines.
-fn content_sources(tool: &Tool) -> Vec<Source> {
-	texts(tool)
+fn content_sources<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<Source> {
+	texts
 		.flat_map(str::lines)
 		.filter_map(|line| {
 			let line = line.trim();
@@ -165,6 +186,25 @@ fn content_sources(tool: &Tool) -> Vec<Source> {
 			let url = line[open + 2..].strip_suffix(')')?;
 			(url.starts_with("http://") || url.starts_with("https://"))
 				.then(|| Source { title: line[..open].trim().to_owned(), url: url.to_owned() })
+		})
+		.collect()
+}
+
+/// Exa's MCP results put the title and URL on consecutive lines.
+fn listed_sources<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<Source> {
+	let mut title = None;
+	texts
+		.flat_map(str::lines)
+		.filter_map(|line| {
+			let previous = title.take();
+			let line = line.trim();
+			if let Some(name) = line.strip_prefix("Title:") {
+				title = Some(name.trim());
+			}
+			let url = line.strip_prefix("URL:")?.trim();
+			let title = previous?;
+			(url.starts_with("http://") || url.starts_with("https://"))
+				.then(|| Source { title: title.to_owned(), url: url.to_owned() })
 		})
 		.collect()
 }
@@ -357,5 +397,74 @@ mod tests {
 				.any(|m| m.props()["key"] == "answer");
 			assert_eq!(answer, case.answer, "{name}: answer");
 		}
+	}
+
+	#[test]
+	fn exa_mcp_searches_show_their_source_links() {
+		for name in ["mcp_exa_web_search_exa", "mcp__exa__web_search_exa"] {
+			let mut t = live();
+			apply(&mut t, &[json!({"sessionUpdate":"tool_call","toolCallId":"call_exa","name":name,
+					"title":"Run Exa search","kind":"other","status":"completed",
+					"rawInput":{"query":"acp","toolSummary":"Search for ACP"},
+					"content":[{"type":"content","content":{"type":"text","text":
+						"Title: Tool calls\nURL: https://example.com/tool-calls\n\
+						Highlights:\nURL: https://example.com/not-a-result\n\n\
+						Title: Terminals\nURL: https://example.com/terminals\n"}}]})]);
+			let nodes = render(&t);
+			let n = tool(&nodes, "call_exa");
+			assert_eq!(n.props()["role"], "omp.tool.web_search", "{name}");
+			assert_eq!(n.props()["target"], "acp", "{name}");
+			let links: Vec<_> = all(n, "row")
+				.into_iter()
+				.filter(|r| r.props()["role"] == "omp.tool.source")
+				.map(|r| r.props()["href"].as_str().expect("a source link"))
+				.collect();
+			assert_eq!(
+				links,
+				["https://example.com/tool-calls", "https://example.com/terminals"],
+				"{name}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_codex_exa_call_shows_the_query_and_wrapped_result() {
+		let mut t = live();
+		apply(&mut t, &[
+			json!({"sessionUpdate":"tool_call","toolCallId":"exa","kind":"execute",
+				"title":"mcp.exa.web_search_exa","status":"in_progress",
+				"rawInput":{"server":"exa","tool":"web_search_exa","arguments":{"query":"ACP terminal output"}},
+				"_meta":{"is_mcp_tool_call":true}}),
+			json!({"sessionUpdate":"tool_call_update","toolCallId":"exa","status":"completed",
+				"rawOutput":{"result":{"content":[{"type":"text",
+					"text":"Title: Terminal output\nURL: https://example.com/terminal-output"}]},"error":null}}),
+		]);
+		let nodes = render(&t);
+		let exa = tool(&nodes, "exa");
+		assert_eq!(exa.props()["role"], "omp.tool.web_search");
+		assert_eq!(exa.props()["target"], "ACP terminal output");
+		assert!(all(exa, "row").into_iter().any(|row| {
+			row.props()["role"] == "omp.tool.source"
+				&& row.props()["href"] == "https://example.com/terminal-output"
+		}));
+	}
+
+	#[test]
+	fn exa_highlights_do_not_replace_sources_with_parenthesized_links() {
+		let mut t = live();
+		apply(&mut t, &[json!({"sessionUpdate":"tool_call","toolCallId":"exa","kind":"other",
+			"name":"mcp__exa__web_search_exa","title":"Run Exa search","status":"completed",
+			"rawInput":{"query":"acp"},
+			"content":[{"type":"content","content":{"type":"text","text":
+				"Title: Tool calls\nURL: https://example.com/tool-calls\n\
+				Highlights:\nSee the related guide (https://example.com/related)\n\
+				Title: Terminals\nURL: https://example.com/terminals"}}]})]);
+		let nodes = render(&t);
+		let links: Vec<_> = all(tool(&nodes, "exa"), "row")
+			.into_iter()
+			.filter(|row| row.props()["role"] == "omp.tool.source")
+			.map(|row| row.props()["href"].as_str().expect("a source link"))
+			.collect();
+		assert_eq!(links, ["https://example.com/tool-calls", "https://example.com/terminals"]);
 	}
 }
