@@ -69,6 +69,7 @@ impl App {
 			return;
 		};
 		let events = client.poll();
+		self.fit(ui.tern.caps().cols);
 		let mut changed = !events.is_empty();
 		for event in events {
 			self.screen.dirty = true;

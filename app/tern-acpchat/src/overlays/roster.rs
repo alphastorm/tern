@@ -20,6 +20,8 @@ pub struct Roster {
 	rows:     Vec<SubagentRow>,
 	/// The highlighted row's id.
 	selected: Option<String>,
+	/// The pane has no room for columns beside the rows.
+	narrow:   bool,
 }
 
 impl Roster {
@@ -29,7 +31,14 @@ impl Roster {
 	/// The roster over `rows`, the first one highlighted.
 	pub fn new(rows: Vec<SubagentRow>) -> Self {
 		let selected = rows.first().map(|r| r.id.clone());
-		Self { rows, selected }
+		Self { rows, selected, narrow: false }
+	}
+
+	/// The roster for a `narrow` pane, or a wide one.
+	#[must_use]
+	pub const fn narrow(mut self, narrow: bool) -> Self {
+		self.narrow = narrow;
+		self
 	}
 
 	/// The row ids, in order.
@@ -51,10 +60,16 @@ impl Roster {
 					"detail": r.task,
 					"depth": r.depth,
 					"badges": [{"text": text, "tone": tone}],
-					"facts": {"tools": r.tools, "time": elapsed(took)},
 				});
+				if !self.narrow {
+					item["facts"] = json!({"tools": r.tools, "time": elapsed(took)});
+				}
 				if !r.model.is_empty() {
-					item["facts"]["model"] = json!(r.model);
+					if self.narrow {
+						item["detail"] = json!(format!("{} · {}", r.model, r.task));
+					} else {
+						item["facts"]["model"] = json!(r.model);
+					}
 				}
 				item
 			})
@@ -225,7 +240,9 @@ impl Overlay for Roster {
 	}
 
 	fn feed(&mut self, feed: Feed) {
-		if let Feed::Agents(rows) = feed {
+		if let Feed::Narrow(narrow) = feed {
+			self.narrow = narrow;
+		} else if let Feed::Agents(rows) = feed {
 			self.rows = rows;
 			let kept = self
 				.selected
@@ -274,6 +291,19 @@ mod tests {
 		assert!(shown.contains("Check tests") && shown.contains("All green so far"));
 		let parent = preview(roster.selected_row().expect("the first row is selected"));
 		assert!(!parent.contains("All green so far"), "each row previews only itself");
+	}
+
+	#[test]
+	fn a_phone_shows_the_model_before_the_task_and_no_columns() {
+		let mut agent = row("a");
+		agent.model = "Gemini Neon".into();
+		let mut roster = Roster::new(vec![agent, row("b")]);
+		assert_eq!(roster.items(0)[0]["facts"]["model"], "Gemini Neon");
+		roster.feed(Feed::Narrow(true));
+		let items = roster.items(0);
+		assert_eq!(items[0]["detail"], "Gemini Neon · Explore");
+		assert_eq!(items[1]["detail"], "Explore");
+		assert!(items.iter().all(|item| item.get("facts").is_none()));
 	}
 
 	#[test]
