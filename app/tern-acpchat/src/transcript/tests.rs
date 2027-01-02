@@ -187,6 +187,26 @@ fn chunks_merge_into_text_and_a_timed_thought() {
 /// block's) draws beside that block instead of failing the whole chat
 /// with a duplicate key: cards key in their own namespace.
 #[test]
+fn a_reply_without_words_draws_nothing() {
+	let mut t = Transcript::new();
+	t.submit("hi", 0, 1_000);
+	// Antigravity sends one while it waits for a command in the background.
+	apply(&mut t, said("\n"), 2_000);
+	let call = json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "make",
+		"kind": "execute", "status": "completed"});
+	apply(&mut t, call, 2_500);
+	apply(&mut t, said("\n\ndone"), 3_000);
+	let nodes = render(&t);
+	let replies = with_role_in(&nodes, "omp.assistant");
+	// The turn's first one stays as its anchor, without anything in it.
+	let drawn: Vec<_> = replies
+		.iter()
+		.map(|reply| reply.child_nodes().len())
+		.collect();
+	assert_eq!(drawn, [0, 1]);
+}
+
+#[test]
 fn a_call_named_like_a_text_block_renders_beside_it() {
 	let mut t = Transcript::new();
 	t.submit("list it", 0, 1_000);

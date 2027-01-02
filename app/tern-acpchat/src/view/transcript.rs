@@ -293,6 +293,7 @@ fn turn(
 		i += 1;
 		let block_key = format!("b{at}");
 		match &turn.blocks[at] {
+			Block::Text(text, _) if text.trim().is_empty() => {},
 			Block::Text(text, _) => {
 				let mut md = ui::md(text.as_str()).key(block_key);
 				// Only the turn's last block is still being written.
