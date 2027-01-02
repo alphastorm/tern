@@ -16361,6 +16361,45 @@ fn code_heads_are_icons_in_reader_and_spine_and_words_in_console() {
 	}
 }
 
+/// The circle beside an answer holds the program's sign: a symbol drawn in it,
+/// or a character.
+#[test]
+fn spine_puts_antigravitys_symbol_beside_its_answers() {
+	for (app, sign, drawn) in [("agy", "", true), ("hermes", "☤", false), ("frobnicate", "✦", false)]
+	{
+		let mut pane = Pane::new();
+		pane.chat = Chat::Spine;
+		pane
+			.screen
+			.feed(&apc("q", &json!({"q": "hello", "v": [1], "app": app})));
+		pane.main(&[json!({"id": "a", "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": "m", "k": "md", "p": {"text": "Done."}},
+		]})]);
+		pane.sync();
+		let ui = &pane.app.ui;
+		let circle = ui
+			.children(pane.el("m").expect("the answer"))
+			.iter()
+			.copied()
+			.find(|&n| ui.node(n).pseudo == Some(css::PseudoElement::Before))
+			.expect("the circle");
+		let text: String = ui
+			.children(circle)
+			.iter()
+			.map(|&n| ui.text_content(n))
+			.collect();
+		assert_eq!(text, sign);
+		let images = format!(
+			"{:?}",
+			ui.node(circle)
+				.style()
+				.computed
+				.get(Property::BackgroundImage)
+		);
+		assert_eq!(images.contains("svg"), drawn, "{app}: {images}");
+	}
+}
+
 #[test]
 fn a_run_streams_its_output_under_the_code_and_says_how_it_ended() {
 	let mut pane = Pane::new();

@@ -159,6 +159,7 @@ versions (`src/changelog.rs`).
 
 #### omp & agent chats
 
+- Antigravity shows its own symbol in tabs, the agent picker and the Spine chat style, where it had a sparkle
 - New ACP chats start on the model and thinking level you last picked with that agent in Tern, before the default in the agent's own settings
 - Console chats no longer show triple-backtick fences around commands, code and diagrams, and follow Chat width (Settings › Appearance › Programs)
 - A hibernated chat shows in full color as soon as it's back, without finishing the wake animation first

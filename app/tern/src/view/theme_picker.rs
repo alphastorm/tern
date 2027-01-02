@@ -331,6 +331,12 @@ pub fn tint(app: &mut Tern, variant: &Variant, sheet: Option<&str>) {
 		}
 	}
 	app.ui.add_class(root, "tn-themed");
+	// A mark drawn as an image can't take `--grad-ink`: the sheets pick one by
+	// this.
+	let dark = variant
+		.tokens()
+		.any(|(name, ink)| name == "--grad-ink" && ink == Rgb8::BLACK.opaque());
+	app.ui.toggle_class(root, "tn-dark-marks", dark);
 }
 
 /// Supply the picked appearance's looks once per opening, slot or catalog
