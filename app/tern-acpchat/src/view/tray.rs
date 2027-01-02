@@ -43,6 +43,12 @@ pub(super) struct Chat<'a> {
 	pub look:   Option<&'a Look>,
 }
 
+/// A TSP key is part of a dotted path. The length keeps a call id ending
+/// in `.head`, for example, from naming another call's child node.
+fn call_key(id: &str) -> String {
+	format!("tool:{}:{id}", id.len())
+}
+
 /// The host owns selection and folds the finished tray down to dots.
 pub(super) fn node(transcript: &Transcript, chat: Chat<'_>, now: u64) -> Node<Msg> {
 	let (mut finished, mut stopped, mut agents) = (Vec::new(), Vec::new(), Vec::new());
@@ -218,7 +224,7 @@ fn step(call: &Tool, now: u64) -> Node<Msg> {
 		ToolStatus::Running | ToolStatus::Pending => ("run", Some(call.started)),
 	};
 	let mut row = ui::row()
-		.key(call.id.as_str())
+		.key(call_key(&call.id))
 		.role("omp.tray.ev")
 		.prop("state", state)
 		.gap("xs")
@@ -261,7 +267,7 @@ fn done_look(finished: &[Observed<'_>], chat: Chat<'_>) -> Node<Msg> {
 			short(plain(agent.activity().trim().lines().next().unwrap_or_default()))
 		};
 		ui::row()
-			.key(tools::key(&agent.tool.id))
+			.key(call_key(&agent.tool.id))
 			.role("omp.tray.done.item")
 			.prop("ref", agent.name)
 			.prop("status", "done")
@@ -422,7 +428,7 @@ fn card(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
 	}
 	let (doing, line) = doing(agent);
 	let mut card = ui::col()
-		.key(tools::key(&tool.id))
+		.key(call_key(&tool.id))
 		.role("omp.tray.card")
 		.prop("item", "agent")
 		.prop("ref", agent.name)
@@ -940,6 +946,45 @@ mod tests {
 		assert_eq!(tray.props()["peek"], DONE);
 		Doc::from_view(View::new().dock([tray]))
 			.expect("the finished card and list can share the frame with reserved child IDs");
+	}
+
+	#[test]
+	fn dotted_tray_ids_do_not_reuse_a_descendants_address() {
+		use stencil_hash::HashSet;
+		use tern_sdk::{
+			View,
+			reconcile::{Doc, Tree},
+		};
+
+		fn visit<'a>(tree: &'a Tree, ids: &mut HashSet<&'a str>) {
+			assert!(ids.insert(tree.id()), "duplicate TSP id {}", tree.id());
+			for child in tree.children() {
+				visit(child, ids);
+			}
+		}
+
+		use ToolStatus::{Done, Running};
+		let mut t = with_children(&[
+			("audit", Running, 0),
+			("audit.head", Running, 0),
+			("read", Done, 4_000),
+			("read.name", Done, 3_000),
+			("check", Done, 2_000),
+			("test", Done, 1_000),
+		]);
+		let spawn = json!({"sessionUpdate":"subagent_update", "sessionId":"child",
+			"title":"Review", "description":"Check the parser"});
+		t.apply(serde_json::from_value(spawn).unwrap(), 6_000, &mut |_, _| None);
+		for id in ["parse", "parse.tool"] {
+			let step = json!({"sessionUpdate":"tool_call", "toolCallId":id,
+				"kind":"read", "title":"parser.rs", "status":"completed"});
+			t.apply_thread("child", serde_json::from_value(step).unwrap(), 6_100, &mut |_, _| None);
+		}
+		for look in [Look::Finished, Look::Child("child".into())] {
+			let chat = Chat { models: &[], model: "", window: None, look: Some(&look) };
+			let doc = Doc::from_view(View::new().dock([node(&t, chat, 7_000)])).unwrap();
+			visit(doc.regions()[1].as_ref().unwrap(), &mut HashSet::default());
+		}
 	}
 
 	#[test]
