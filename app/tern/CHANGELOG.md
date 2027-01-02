@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - Antigravity's questions, timers, MCP and swarm calls show in a chat as what they do; one Enter answers a single question
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
