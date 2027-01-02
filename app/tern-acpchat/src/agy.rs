@@ -592,7 +592,7 @@ fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> 
 	tail_until(root, session, offset, u64::MAX, steps)
 }
 
-/// One bounded batch of the full log's lines that start before `until`. Keep
+/// One bounded batch of the full log's lines that end by `until`. Keep
 /// the cursor before a partial final line until agy appends its newline,
 /// including when a UTF-8 character is split across writes. A line longer than
 /// a batch is skipped whole, so the steps after it still arrive.
@@ -614,10 +614,10 @@ fn tail_until(
 	}
 	let mut file = File::open(path)?;
 	file.seek(SeekFrom::Start(*offset))?;
-	let mut reader = BufReader::new(file);
+	let mut reader = BufReader::new(file.take(len - *offset));
 	let mut line = Vec::new();
 	let start = *offset;
-	while steps.len() < 128 && *offset - start < 512 * 1024 && *offset < until {
+	while steps.len() < 128 && *offset - start < 512 * 1024 && *offset < len {
 		line.clear();
 		let n = reader.by_ref().take(8 << 20).read_until(b'\n', &mut line)?;
 		if n == 0 {
@@ -1071,6 +1071,11 @@ mod tests {
 		fs::write(&log, format!("{long}{LINE}")).unwrap();
 		let mut offset = 0;
 		let mut steps = Vec::new();
+		let fence = long.len() as u64 - 2;
+		let err = tail_until(root, CHILD, &mut offset, fence, &mut steps)
+			.expect_err("the oversized line didn't end before the fence");
+		assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+		assert_eq!(offset, 0);
 		tail(root, CHILD, &mut offset, &mut steps).expect("skipping the long line");
 		assert!(steps.is_empty(), "the overlong line is not a step");
 		assert_eq!(offset, long.len() as u64);

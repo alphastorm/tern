@@ -197,7 +197,13 @@ fn read(
 			let mut waited = Duration::ZERO;
 			let past = loop {
 				match past_of(&home, &session, &span) {
-					Ok(past) if waited >= RESULT || !past.partial && past.answers(&calls) => break past,
+					Ok(past)
+						if span.end != u64::MAX
+							|| waited >= RESULT
+							|| !past.partial && past.answers(&calls) =>
+					{
+						break past;
+					},
 					Ok(_) => {},
 					Err(error) => {
 						tracing::debug!(%error, "no records of the Antigravity chat");
@@ -224,7 +230,7 @@ fn past_of(home: &Path, session: &str, span: &Range<u64>) -> io::Result<Past> {
 	let until = size.min(span.end);
 	let mut past = Past { end: from, ..Past::default() };
 	if until - from > WHOLE {
-		past.end = until;
+		past.end = last_line_end(&log_of(&root, session)?, from, until)?;
 	} else {
 		log(&root, session, until, &mut past);
 	}
@@ -246,7 +252,7 @@ fn past_of(home: &Path, session: &str, span: &Range<u64>) -> io::Result<Past> {
 /// Adds the log of conversation `session` to `past`, from its end until
 /// `until`.
 fn log(root: &Path, session: &str, until: u64, past: &mut Past) {
-	loop {
+	while past.end < until {
 		let mut steps = Vec::new();
 		let more = tail_until(root, session, &mut past.end, until, &mut steps);
 		past.log.append(&mut steps);
@@ -254,7 +260,7 @@ fn log(root: &Path, session: &str, until: u64, past: &mut Past) {
 			Ok(true) => {},
 			Ok(false) => break,
 			// A line that is broken, or that agy is writing just now.
-			Err(_) => match next_line(root, session, past) {
+			Err(_) => match next_line(root, session, until, past) {
 				Ok(true) => {},
 				Ok(false) => {
 					past.partial = true;
@@ -290,7 +296,7 @@ fn log(root: &Path, session: &str, until: u64, past: &mut Past) {
 
 /// Takes the line of the log that `past` ends at, or passes it when it is
 /// broken; false when agy is still writing it.
-fn next_line(root: &Path, session: &str, past: &mut Past) -> io::Result<bool> {
+fn next_line(root: &Path, session: &str, until: u64, past: &mut Past) -> io::Result<bool> {
 	let path = log_of(root, session)?;
 	if !path.symlink_metadata()?.is_file() {
 		return Err(io::ErrorKind::InvalidInput.into());
@@ -298,9 +304,8 @@ fn next_line(root: &Path, session: &str, past: &mut Past) -> io::Result<bool> {
 	let mut file = File::open(path)?;
 	file.seek(SeekFrom::Start(past.end))?;
 	let mut line = Vec::new();
-	let n = BufReader::new(file)
-		.take(8 << 20)
-		.read_until(b'\n', &mut line)?;
+	let n =
+		BufReader::new(file.take((until - past.end).min(8 << 20))).read_until(b'\n', &mut line)?;
 	if n == 0 {
 		return Err(io::ErrorKind::UnexpectedEof.into());
 	}
@@ -313,6 +318,25 @@ fn next_line(root: &Path, session: &str, past: &mut Past) -> io::Result<bool> {
 	}
 	past.end += n as u64;
 	Ok(true)
+}
+
+/// When skipping a large log, still leave the next read at a line boundary.
+fn last_line_end(path: &Path, from: u64, mut end: u64) -> io::Result<u64> {
+	if !path.symlink_metadata()?.is_file() {
+		return Err(io::ErrorKind::InvalidInput.into());
+	}
+	let mut file = File::open(path)?;
+	let mut buf = [0; 8192];
+	while end > from {
+		let len = (end - from).min(buf.len() as u64) as usize;
+		end -= len as u64;
+		file.seek(SeekFrom::Start(end))?;
+		file.read_exact(&mut buf[..len])?;
+		if let Some(at) = buf[..len].iter().rposition(|&byte| byte == b'\n') {
+			return Ok(end + at as u64 + 1);
+		}
+	}
+	Ok(from)
 }
 
 /// The steps of conversation `session` from `first` on, in order; those that
@@ -435,6 +459,69 @@ pub mod tests {
 		// It got shorter: nothing is known of it.
 		std::fs::write(&file, asked(5)).expect("the log");
 		assert_eq!(look(told..u64::MAX), (vec![5], asked(5).len() as u64, false));
+	}
+
+	#[test]
+	fn a_snapshot_leaves_a_line_completed_later_for_the_live_reader() {
+		use std::io::Write as _;
+
+		let home = tempfile::tempdir().expect("home");
+		store(home.path());
+		let logs = home
+			.path()
+			.join(format!(".gemini/antigravity-cli/brain/{SESSION}/.system_generated/logs"));
+		std::fs::create_dir_all(&logs).expect("agy's logs");
+		let path = logs.join("transcript_full.jsonl");
+		let asked = r#"{"type":"USER_INPUT","step_index":2}"#;
+		let next = r#"{"type":"USER_INPUT","step_index":3}"#;
+		for fourth in [next, "a broken line", &format!("{next}{}", " ".repeat(9 << 20))] {
+			let (prefix, suffix) = fourth.split_at(fourth.len() - 2);
+			let mut file = File::create(&path).expect("agy's log");
+			writeln!(file, "{asked}").unwrap();
+			let end = file.stream_position().unwrap();
+			write!(file, "{prefix}").unwrap();
+			let fence = file.stream_position().unwrap();
+			writeln!(file, "{suffix}\n{next}").unwrap();
+
+			let snapshot = past_of(home.path(), SESSION, &(0..fence)).unwrap();
+			assert_eq!(snapshot.end, end);
+			assert!(snapshot.partial);
+			assert_eq!(
+				snapshot
+					.log
+					.iter()
+					.filter_map(Step::index)
+					.collect::<Vec<_>>(),
+				[2]
+			);
+			let live = past_of(home.path(), SESSION, &(snapshot.end..u64::MAX)).unwrap();
+			let steps: Vec<_> = live.log.iter().filter_map(Step::index).collect();
+			assert_eq!(steps, if fourth == next { vec![3, 3] } else { vec![3] });
+		}
+	}
+
+	#[test]
+	fn skipping_a_large_snapshot_keeps_its_last_line_for_the_live_reader() {
+		use std::io::Write as _;
+
+		let home = tempfile::tempdir().expect("home");
+		store(home.path());
+		let logs = home
+			.path()
+			.join(format!(".gemini/antigravity-cli/brain/{SESSION}/.system_generated/logs"));
+		std::fs::create_dir_all(&logs).expect("agy's logs");
+		let mut file = File::create(logs.join("transcript_full.jsonl")).expect("agy's log");
+		file.seek(SeekFrom::Start(WHOLE)).unwrap();
+		writeln!(file).unwrap();
+		let end = file.stream_position().unwrap();
+		write!(file, r#"{{"type":"USER_INPUT""#).unwrap();
+		let fence = file.stream_position().unwrap();
+		writeln!(file, r#","step_index":2}}"#).unwrap();
+
+		let snapshot = past_of(home.path(), SESSION, &(0..fence)).unwrap();
+		assert_eq!(snapshot.end, end);
+		let live = past_of(home.path(), SESSION, &(snapshot.end..u64::MAX)).unwrap();
+		assert_eq!(live.log[0].index(), Some(2));
 	}
 
 	#[test]
