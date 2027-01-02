@@ -735,10 +735,17 @@ pub fn lang_of(path: &Path) -> Option<&'static str> {
 // Diffs
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! {
+	pub(super) static DIFFS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The hunks of `old` → `new` (3 lines of context) as a `diff` node's
 /// `hunks` (omp's `nativeDiff` shape: `oldStart`, `newStart`, `+`/`-`/` `
 /// lines).
 fn diff_hunks(old: Option<&str>, new: &str) -> Vec<Hunk> {
+	#[cfg(test)]
+	DIFFS_BUILT.set(DIFFS_BUILT.get() + 1);
 	stencil_diff::structured_patch_hunks(old.unwrap_or(""), new, Some(3))
 		.into_iter()
 		.map(|h| Hunk {

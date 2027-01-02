@@ -984,4 +984,56 @@ mod tests {
 			.collect();
 		assert_eq!(prompts, ["Check the parser"]);
 	}
+
+	#[test]
+	fn the_tray_reuses_edit_counts_until_the_call_changes() {
+		let update = |t: &mut Transcript, update: Value| {
+			t.apply(serde_json::from_value(update).unwrap(), 1_000, &mut |_, _| None);
+		};
+		let child = |t: &mut Transcript, update: Value| {
+			t.apply_thread("child", serde_json::from_value(update).unwrap(), 1_100, &mut |_, _| None);
+		};
+		let content = |new: &str| {
+			json!([{"type":"diff", "path":"/work/parser.rs",
+			"oldText":"first\nsecond\n", "newText":new}])
+		};
+		let mut t = Transcript::new();
+		update(
+			&mut t,
+			json!({"sessionUpdate":"subagent_update", "sessionId":"child",
+			"title":"Review", "description":"Check it"}),
+		);
+		child(
+			&mut t,
+			json!({"sessionUpdate":"tool_call", "toolCallId":"edit",
+			"kind":"edit", "title":"parser.rs", "status":"completed",
+			"content":content("first\nchanged\n")}),
+		);
+		let rendered = |t: &Transcript, now| {
+			let chat = Chat { models: &[], model: "", window: None, look: None };
+			let tray = node(t, chat, now);
+			let outcome = tools::testkit::all(&tray, "text")
+				.into_iter()
+				.find(|n| n.props()["role"] == "omp.tray.outcome")
+				.unwrap();
+			said(outcome).unwrap()
+		};
+		let before = tools::DIFFS_BUILT.get();
+		assert_eq!(rendered(&t, 2_000), "+1 −1");
+		update(
+			&mut t,
+			json!({"sessionUpdate":"agent_message_chunk",
+			"content":{"type":"text", "text":"Unrelated reply"}}),
+		);
+		assert_eq!(rendered(&t, 2_100), "+1 −1");
+		assert_eq!(tools::DIFFS_BUILT.get() - before, 1, "the reply did not replace the edit");
+
+		child(
+			&mut t,
+			json!({"sessionUpdate":"tool_call_update", "toolCallId":"edit",
+			"content":content("first\nchanged\nextra\n")}),
+		);
+		assert_eq!(rendered(&t, 2_200), "+2 −1");
+		assert_eq!(tools::DIFFS_BUILT.get() - before, 2, "the patched edit was diffed once");
+	}
 }
