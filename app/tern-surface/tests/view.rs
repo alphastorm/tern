@@ -325,6 +325,51 @@ fn equal_card_keys_under_different_parents_keep_separate_folds() {
 	);
 }
 
+/// No box around the heading of a new chat cuts its letters, though its line
+/// is lower than they are and the last one sticks out of their tight spacing.
+#[test]
+fn a_chats_heading_shows_its_letters_whole_in_every_chat_style() {
+	for chat in [Chat::Reader, Chat::Spine, Chat::Console] {
+		let mut pane = Pane::new();
+		pane.chat = chat;
+		pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "welcome", "k": "card", "p": {"role": "omp.welcome"}, "c": [
+				{"id": "lockup", "k": "row", "p": {"role": "omp.welcome.lockup", "align": "center"}, "c": [
+					{"id": "mark", "k": "col", "p": {"role": "omp.welcome.mark"}, "c": [
+						{"id": "name", "k": "text", "p": {"role": "omp.welcome.wordmark",
+							"wrap": "none", "spans": [{"t": "Antigravity", "s": "strong"}]}},
+						{"id": "version", "k": "text", "p": {"role": "omp.welcome.version",
+							"wrap": "none", "spans": [{"t": "1.6.7", "s": "dim"}]}},
+					]},
+				]},
+			]},
+		]}]]));
+		pane.sync();
+		// It slides in first.
+		pane.pass(3000.0);
+		let name = pane.el("name").expect("the heading");
+		let ui = &mut pane.app.ui;
+		let at = ui.rect(name).raw();
+		let letters = ui.glyph_ink(name).expect("its letters") + Vec2::new(at.x, at.y);
+		let boxes: Vec<NodeId> = ui.inclusive_ancestors(name).collect();
+		for node in boxes {
+			let around = ui.rect(node).raw();
+			let style = &ui.node(node).style().computed;
+			let clips = |axis| style.keyword(axis).is_some_and(|k| k != Keyword::Visible);
+			assert!(
+				!clips(Property::OverflowY)
+					|| (letters.y >= around.y - 0.1 && letters.bottom() <= around.bottom() + 0.1),
+				"{chat:?}: {letters:?} is cut above or below by {around:?}"
+			);
+			assert!(
+				!clips(Property::OverflowX)
+					|| (letters.x >= around.x - 0.1 && letters.right() <= around.right() + 0.1),
+				"{chat:?}: {letters:?} is cut at a side by {around:?}"
+			);
+		}
+	}
+}
+
 #[test]
 fn a_live_thought_shows_whole_in_every_chat_style() {
 	for chat in [Chat::Reader, Chat::Spine, Chat::Console] {
