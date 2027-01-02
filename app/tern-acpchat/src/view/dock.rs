@@ -37,6 +37,19 @@ pub struct Queued {
 	pub delivery:    Delivery,
 	/// An interrupt waiting for a command to run, or the command itself.
 	pub held:        bool,
+	/// Verbatim text from a side turn, meant only for the chat it came from.
+	pub promotion:   Option<Promotion>,
+}
+
+/// The session and exact side turn whose text was offered to the main chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Promotion {
+	/// The main session that may receive the text.
+	pub session: acp::SessionId,
+	/// The side card's transcript entry.
+	pub note:    u64,
+	/// The specific turn of that card that was offered.
+	pub turn:    usize,
 }
 
 /// When a prompt submitted while a turn runs reaches the agent, as omp's
@@ -90,6 +103,8 @@ pub enum Action {
 	Focus(String),
 	/// Return to the parent's draft.
 	Back,
+	/// The next message goes to the main chat again.
+	BackToChat,
 	/// Move the chat to this folder, picked from Tern's folder chip
 	/// (`session.move`).
 	Move(PathBuf),
@@ -144,6 +159,10 @@ pub struct Dock<'a> {
 	pub cost:        Option<&'a Cost>,
 	/// The completion's ghost text.
 	pub ghost:       &'a str,
+	/// The next message goes to a side conversation.
+	pub side:        bool,
+	/// The draft starts a new side conversation.
+	pub asks:        bool,
 	/// The composer folds to its one row: a docked question over it holds
 	/// the keys.
 	pub folded:      bool,
@@ -428,9 +447,14 @@ fn queue(steering: Option<&str>, queued: &[Queued]) -> Node<Msg> {
 
 /// The composer: meter, chips, editor and bar.
 fn composer(cx: &Dock<'_>) -> Node<Msg> {
+	let role = match (cx.side, cx.asks) {
+		(true, _) => "omp.editor.btw",
+		(_, true) => "omp.editor.btw-ask",
+		_ => "omp.editor",
+	};
 	let mut col = ui::col()
 		.key("editor")
-		.role("omp.editor")
+		.role(role)
 		.prop("composerPart", "composer")
 		.prop("markdown", true)
 		.prop("foldUnfocused", true)
@@ -501,6 +525,19 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 	if !cx.ghost.is_empty() {
 		editor = editor.ghost(cx.ghost);
 	}
+	let mode = (cx.side || cx.asks).then(|| {
+		let back = stencil_i18n::tr!("view_dock.back_to_the_chat");
+		ui::row()
+			.key("mode")
+			.role("omp.composer.mode")
+			.tone("accent")
+			.align("center")
+			.title(back.as_ref())
+			.aria(back.as_ref())
+			.actions(Actions::new().click("back"))
+			.on_click(msg(Action::BackToChat))
+			.child(ui::icon("question").key("icon"))
+	});
 	col = col.child(
 		ui::row()
 			.align("start")
@@ -508,6 +545,7 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 			.key("line")
 			.role("omp.composer.line")
 			.prop("composerPart", "fold-row")
+			.children(mode)
 			.child(editor),
 	);
 	col.child(bar(cx)).into()
@@ -705,7 +743,7 @@ fn bar(cx: &Dock<'_>) -> Node<Msg> {
 				.wrap("none"),
 		);
 	}
-	if cx.busy.is_some() {
+	if cx.busy.is_some() && !(cx.side || cx.asks) {
 		bar = bar.child(
 			ui::text(stencil_i18n::tr!("view_dock.stop").into_owned())
 				.key("stop")
@@ -865,6 +903,8 @@ mod tests {
 			context: None,
 			cost: None,
 			ghost: "",
+			side: false,
+			asks: false,
 			folded: false,
 		};
 		nodes(&cx, None)

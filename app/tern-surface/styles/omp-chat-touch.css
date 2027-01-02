@@ -4,6 +4,22 @@
 
 @scope (html.tn-phone) {
 	html.tn-phone {
+		/* The side question keeps the full header width on phone. Its tools
+		   sit together below it with room to tap. */
+		.sf-row[data-role='omp.btw.note.actions'] {
+			flex-basis: 100%;
+			justify-content: flex-end;
+			> .sf-icon {
+				width: var(--tp-row);
+				height: var(--tp-row);
+			}
+		}
+		.sf-row[data-role='omp.btw.note.folded'],
+		.sf-text[data-role='omp.btw.inject.action'] {
+			min-height: var(--tp-row);
+			align-content: center;
+		}
+
 		/* a long press on a word of a message selects it, inside that message, under the host's edit
 		   menu (Tern's chat_select.rs); anywhere else in a chat's transcript (a chat-styled `main`,
 		   view.rs `Chat::class`: its thoughts, tool cards and command blocks, the room around the

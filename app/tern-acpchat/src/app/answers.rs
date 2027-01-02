@@ -141,6 +141,8 @@ impl App {
 							self.sign_in.owed = false;
 							self.sign_in.offer = None;
 							self.news.forget();
+							self.talk_to(None);
+							self.stop_asides();
 							self.transcript.start_session(keep);
 							ui.raw(&osc::title(self.name()));
 						}
@@ -304,6 +306,7 @@ impl App {
 			},
 			Pending::Steer => self.steered(ui, SteerOutcome::parse(&result)),
 			Pending::Delete(id) => {
+				self.drop_side_chats(&id);
 				if self.agy() {
 					// A late answer cannot recreate a deleted chat's selection.
 					self.forget(
@@ -319,7 +322,7 @@ impl App {
 				self.overlays.feed(picker::SESSIONS, Feed::Deleted(id));
 			},
 			Pending::Close => {},
-			Pending::Aside { note, step } => self.aside_answered(note, step, result),
+			Pending::Aside { run, step } => self.aside_answered(run, step, result),
 			Pending::Logout => {
 				// Not every agent reports the change (`_auth/status_update`).
 				self.drop_quota();
@@ -502,7 +505,7 @@ impl App {
 			Pending::QuotaStatus => {
 				tracing::debug!(code = err.code, message = %err.message, "quota/status failed");
 			},
-			Pending::Aside { note, step } => self.aside_refused(note, step, err),
+			Pending::Aside { run, step } => self.aside_refused(run, step, err),
 			Pending::Logout => {
 				self.transcript.notice(
 					Tone::Error,
@@ -531,7 +534,7 @@ impl App {
 				);
 			},
 			Pending::Newest => self.new_session(),
-			Pending::Aside { note, .. } => self.end_aside(note, AsideStatus::Stopped),
+			Pending::Aside { run, .. } => self.end_aside(run, AsideStatus::Stopped),
 			Pending::Sessions => self.overlays.feed(
 				picker::SESSIONS,
 				Feed::Failed(stencil_i18n::tr!("app_answers.cancelled").into_owned()),

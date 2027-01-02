@@ -226,7 +226,10 @@ impl App {
 			.escaped
 			.take()
 			.is_some_and(|at| at.elapsed() < EXIT_ARM);
-		if let Some(shortcut) = shortcut(key, self.draft.composer.text.is_empty()) {
+		let shortcut = shortcut(key, self.draft.composer.text.is_empty());
+		// In Antigravity `?` starts a side question; `?` followed by Enter
+		// still opens the shortcuts.
+		if let Some(shortcut) = shortcut.filter(|s| *s != Shortcut::Help || !self.antigravity()) {
 			return self.shortcut(ui, shortcut, armed);
 		}
 		if key.name == "paste"
@@ -246,6 +249,9 @@ impl App {
 	fn shortcut(&mut self, ui: &mut Ui, shortcut: Shortcut, armed: bool) {
 		match shortcut {
 			Shortcut::Escape => {
+				if self.back_to_chat() {
+					return;
+				}
 				let draft = !self.draft.composer.text.is_empty();
 				let opening = |p: &Pending| {
 					matches!(
@@ -423,6 +429,9 @@ impl App {
 			dock::Action::Back => self.screen.child = None,
 			dock::Action::Move(cwd) => self.move_session(ui, cwd),
 			_ if self.screen.child.is_some() => {},
+			dock::Action::BackToChat => {
+				self.back_to_chat();
+			},
 			dock::Action::Edit(edit) => self.draft.composer.edit_draft(&edit),
 			dock::Action::Undo => self.draft.composer.undo(),
 			dock::Action::Send(text) => {
@@ -443,6 +452,19 @@ impl App {
 			dock::Action::Unqueue => self.unqueue(),
 			dock::Action::Detach(i) => self.draft.composer.detach(i),
 		}
+	}
+
+	/// Leaves a side conversation or removes the prefix from a side draft.
+	fn back_to_chat(&mut self) -> bool {
+		let left = self.talk_to(None);
+		if self.antigravity()
+			&& let Some(text) = self.draft.composer.text.trim_start().strip_prefix('?')
+		{
+			let text = text.trim_start().to_owned();
+			self.draft.composer.set(text, None);
+			return true;
+		}
+		left
 	}
 
 	/// A Tern event no handler took.

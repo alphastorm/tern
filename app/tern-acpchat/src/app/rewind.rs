@@ -40,6 +40,7 @@ impl App {
 			},
 			None => return,
 		}
+		self.talk_to(None);
 		self.draft.composer.set(text, None);
 	}
 }

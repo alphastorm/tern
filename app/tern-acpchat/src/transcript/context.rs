@@ -36,7 +36,7 @@ const FILE_MAX: usize = 64 << 10;
 const PART_MIN: usize = 2 << 10;
 /// The most bytes of images and other attachments the chat keeps for this, and
 /// sends along.
-const MEDIA_MAX: usize = 8 << 20;
+pub const MEDIA_MAX: usize = 8 << 20;
 
 /// What the agent takes along with a session's first prompt.
 pub struct Carry<'a> {
@@ -424,7 +424,7 @@ fn mime(file: &acp::ContentBlock) -> Option<&str> {
 }
 
 /// The bytes `file` holds, as sent.
-fn size(file: &acp::ContentBlock) -> usize {
+pub fn size(file: &acp::ContentBlock) -> usize {
 	match file {
 		acp::ContentBlock::Image(image) => image.data.len(),
 		acp::ContentBlock::Audio(audio) => audio.data.len(),

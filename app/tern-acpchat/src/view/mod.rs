@@ -65,11 +65,19 @@ pub enum Action {
 	Aside(u64, AsideAction),
 }
 
-/// What the user does to a side question's note.
+/// What the user does to a side conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsideAction {
-	/// Copies the answer.
+	/// Copies the latest answer.
 	Copy,
+	/// Copies the whole conversation.
+	CopyAll,
+	/// Aims the composer at this conversation.
+	Talk,
+	/// Tells the main chat what this conversation said.
+	Steer,
+	/// Sends only what its latest answer offers to pass on.
+	Pass,
 	/// Stops answering.
 	Stop,
 	/// Folds the note to one line (`true`), or opens it again.

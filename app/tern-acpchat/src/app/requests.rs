@@ -84,8 +84,8 @@ pub(super) enum Pending {
 	Close,
 	/// A side question's request.
 	Aside {
-		/// Its note's entry id.
-		note: u64,
+		/// Which run of the side conversation.
+		run:  usize,
 		/// Which request.
 		step: Step,
 	},

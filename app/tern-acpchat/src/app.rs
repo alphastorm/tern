@@ -461,6 +461,8 @@ struct Draft {
 	paste:      Paste,
 	/// When an Esc armed the draft's clearing (a second Esc clears it).
 	escaped:    Option<Instant>,
+	/// The side conversation the next message goes to, by its entry id.
+	side:       Option<u64>,
 }
 
 /// What the view keeps between renders.
@@ -591,6 +593,7 @@ impl App {
 				files:      Files::default(),
 				paste:      Paste::new(),
 				escaped:    None,
+				side:       None,
 			},
 			screen: Screen { main: Main::new(), child: None, logo, dirty: true },
 			news: News::new(&launch.tern_version),

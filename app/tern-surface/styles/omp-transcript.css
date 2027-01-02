@@ -2143,6 +2143,26 @@
 		background: var(--fill-2);
 		transition-duration: 0s;
 	}
+	/* A side chat's header actions are available without hover. */
+	.sf-row[data-role='omp.btw.note.actions'] {
+		flex: none;
+		gap: 4px;
+		margin-left: auto;
+	}
+	.sf-col[data-role='omp.btw.inject'] {
+		align-self: stretch;
+		border-top: 1px solid var(--l2);
+		border-bottom: 1px solid var(--l2);
+		padding: 6px 0;
+	}
+	.sf-text[data-role='omp.btw.inject.action'] {
+		align-self: flex-start;
+		padding: 4px 6px;
+		border-radius: 4px;
+		&:hover {
+			background: var(--fill-2);
+		}
+	}
 	/* folded: the tag and the question on one line; the pointer brings it to full ink */
 	.sf-row[data-role='omp.btw.note.folded'] {
 		align-self: flex-start;

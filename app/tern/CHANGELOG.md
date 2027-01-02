@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Changed
+
+#### omp & agent chats
+
+- **Antigravity side chats**: follow up in a `/btw` card, send it to the main chat, and pick it up again after reopening; `?` also starts a side question
+
 ### Fixed
 
 #### Windows

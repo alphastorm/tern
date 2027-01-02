@@ -101,6 +101,21 @@ fn write_log(path: &Path, text: &str) -> io::Result<()> {
 }
 
 impl App {
+	/// Whether a slash command belongs to the chat rather than the agent.
+	pub(super) fn takes_local(&self, name: &str, arg: &str) -> bool {
+		match name {
+			"resume" => {
+				arg.is_empty()
+					&& self.resume_alias()
+					&& (self.agent.can_list() || self.session.index.is_some())
+			},
+			"clear" => arg.is_empty() && !self.advertises("clear"),
+			"btw" => self.antigravity(),
+			"changelog" => self.has_news(),
+			_ => COMMANDS.iter().any(|&(command, ..)| command == name),
+		}
+	}
+
 	/// Opens the prompt selector when this session has a rewindable prompt.
 	pub(super) fn open_rewind(&mut self) {
 		if let Some(picker) = Picker::rewind(&self.transcript) {
@@ -111,6 +126,9 @@ impl App {
 	/// A local slash command; false when `name` isn't one (it goes to the
 	/// agent as prompt text).
 	pub(super) fn local(&mut self, ui: &mut Ui, name: &str, arg: &str) -> bool {
+		if !self.takes_local(name, arg) {
+			return false;
+		}
 		match name {
 			"agent" => self.overlays.open(Picker::agents(&self.launch)),
 			"model" if arg.is_empty() => self.open_model(),
@@ -132,7 +150,6 @@ impl App {
 						.open(Picker::config(config, self.thinking_slider().as_ref()));
 				}
 			},
-			"resume" if !arg.is_empty() || !self.resume_alias() => return false,
 			"sessions" | "resume" if self.agent.can_list() || self.session.index.is_some() => {
 				let current = self.session.id.as_ref().map(|s| s.0.to_string());
 				let picker = Picker::sessions(current.as_deref())
@@ -143,7 +160,7 @@ impl App {
 				self.session.scope = overlay::Scope::Here;
 				self.fetch_sessions(None);
 			},
-			"new" | "clear" if name == "new" || arg.is_empty() && !self.advertises("clear") => {
+			"new" | "clear" => {
 				if self.prompts.turn.is_some() {
 					self.cancel_turn(ui);
 				}
@@ -156,7 +173,7 @@ impl App {
 				);
 			},
 			"fork" => self.fork(),
-			"btw" if self.antigravity() => self.ask_aside(arg),
+			"btw" => self.ask_aside(ui, arg),
 			"rewind" => self.open_rewind(),
 			"log" => {
 				let (messages, log_view) = match (&self.agent.client, &self.agent.last_run) {
@@ -188,7 +205,7 @@ impl App {
 				},
 			},
 			"agents" => self.open_roster(),
-			"changelog" if self.has_news() => self.ask_news(),
+			"changelog" => self.ask_news(),
 			"logout" if self.agent.can_logout() => {
 				let note = (self.launch.agent.id == CLAUDE).then(|| {
 					stencil_i18n::tr!("app_commands.this_also_signs_you_out_of_the_claude_command_line")
@@ -205,12 +222,15 @@ impl App {
 			},
 			"help" => {
 				let theirs = self.agent_commands();
-				self
-					.overlays
-					.open(Help::new(self.local_commands(), self.name(), theirs));
+				self.overlays.open(Help::new(
+					self.local_commands(),
+					self.name(),
+					theirs,
+					self.antigravity(),
+				));
 			},
 			"quit" | "exit" => self.leave.exit = Some(Exit::Quit(0)),
-			_ => return false,
+			_ => unreachable!("local command without a handler: {name}"),
 		}
 		true
 	}

@@ -599,6 +599,7 @@ impl App {
 		if !load && !resume {
 			return self.renew(Renewal { place: self.here(), home: None });
 		}
+		self.talk_to(None);
 		self.stop_asides();
 		// Picking another session replaces the replay. A late answer to the
 		// previous pick must neither adopt it nor roll back the new replay.
@@ -873,12 +874,20 @@ impl App {
 			self.screen.child = None;
 			self.transcript.forget_observed();
 		}
-		if let Some(old) = self.session.id.take_if(|old| *old != id) {
+		if let Some(old) = self.session.id.as_ref().filter(|old| **old != id).cloned() {
 			self.prompts.claude = super::ClaudeCycle::default();
+			self.talk_to(None);
 			self.stop_asides();
+			self.session.id = None;
 			self.close_session(old);
 			self.status.clear(ui);
 		}
+		self.prompts.queue.retain(|prompt| {
+			prompt
+				.promotion
+				.as_ref()
+				.is_none_or(|promotion| promotion.session == id)
+		});
 		if let Some((_, place)) = self.session.moving.take_if(|(session, _)| *session == id) {
 			self.move_to(ui, place);
 		}
@@ -904,6 +913,9 @@ impl App {
 				agy::history::read(home, &id.0, self.wake()).map(|records| (id.clone(), records));
 		}
 		self.session.id = Some(id);
+		if replayed {
+			self.show_kept_asides();
+		}
 		self.sign_in.signed_out = false;
 		self.index_session(None);
 		self.ask_quota();
@@ -941,6 +953,7 @@ impl App {
 						attachments: Vec::new(),
 						delivery: Delivery::Interrupt,
 						held: false,
+						promotion: None,
 					});
 				} else {
 					// The model asked for isn't the chat's: the prompt waits in

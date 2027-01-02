@@ -20,10 +20,12 @@ pub(super) fn legacy_current(models: &legacy::Models) -> &str {
 }
 
 /// The composer's placeholder: the session's title (italic in smart quotes, as
-/// omp draws it) once named, else the agent's ask hint.
-pub(super) fn placeholder(title: Option<&str>, agent: &str) -> ui::Text {
+/// omp draws it) once named, else the agent's ask hint, including the side
+/// question shortcut where supported.
+pub(super) fn placeholder(title: Option<&str>, agent: &str, side: bool) -> ui::Text {
 	match title.map(str::trim).filter(|t| !t.is_empty()) {
 		Some(title) => ui::span(format!("“{title}”")).style("em").into(),
+		None if side => stencil_i18n::tr!("app_render.ask_commands_files_side", agent = agent).into(),
 		None => stencil_i18n::tr!("app_render.ask_commands_files", agent = agent).into(),
 	}
 }
@@ -147,8 +149,19 @@ impl App {
 		let usage = self.transcript.session.usage.as_ref();
 		let readonly =
 			self.agent.client.is_none() || self.sign_in.signed_out || self.agent.install.is_some();
-		let placeholder =
-			placeholder(self.transcript.session.title.as_deref(), self.launch.agent.name.as_str());
+		let side = self.draft.side.is_some();
+		let antigravity = self.antigravity();
+		let placeholder = if side {
+			stencil_i18n::tr!("app_btw.ask_about_this")
+				.into_owned()
+				.into()
+		} else {
+			placeholder(
+				self.transcript.session.title.as_deref(),
+				&self.launch.agent.name,
+				antigravity && self.agent.can_fork(),
+			)
+		};
 		let ghost = if modal {
 			String::new()
 		} else {
@@ -179,6 +192,8 @@ impl App {
 				context: usage.map(|u| (u.used, u.size)),
 				cost: self.transcript.session.cost.as_ref(),
 				ghost: &ghost,
+				side,
+				asks: antigravity && self.draft.composer.text.trim_start().starts_with('?'),
 				folded: child.is_none() && self.overlays.folded(),
 			},
 			self.overlays.dialog(DIALOG_ID),

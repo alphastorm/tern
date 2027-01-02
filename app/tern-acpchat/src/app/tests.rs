@@ -403,6 +403,7 @@ fn queued(text: &str) -> Queued {
 		attachments: Vec::new(),
 		delivery:    Delivery::Interrupt,
 		held:        false,
+		promotion:   None,
 	}
 }
 
@@ -1325,6 +1326,8 @@ impl Chat {
 			context:     None,
 			cost:        None,
 			ghost:       "",
+			side:        false,
+			asks:        false,
 			folded:      false,
 		};
 		dock::nodes(&cx, None)
@@ -3135,16 +3138,20 @@ fn preempted_turns_quiet_cancellations_without_hiding_failures() {
 #[test]
 fn composer_placeholder_uses_session_title_once_named() {
 	assert_eq!(
-		serde_json::to_value(placeholder(Some("Frame queue"), "Antigravity")).unwrap(),
+		serde_json::to_value(placeholder(Some("Frame queue"), "Antigravity", true)).unwrap(),
 		json!([{"t": "“Frame queue”", "s": "em"}])
 	);
 	assert_eq!(
-		serde_json::to_value(placeholder(Some("   "), "Antigravity")).unwrap(),
+		serde_json::to_value(placeholder(Some("   "), "Antigravity", false)).unwrap(),
 		json!("Ask Antigravity — / commands · @ files")
 	);
 	assert_eq!(
-		serde_json::to_value(placeholder(None, "Antigravity")).unwrap(),
+		serde_json::to_value(placeholder(None, "Antigravity", false)).unwrap(),
 		json!("Ask Antigravity — / commands · @ files")
+	);
+	assert_eq!(
+		serde_json::to_value(placeholder(None, "Antigravity", true)).unwrap(),
+		json!("Ask Antigravity — / commands · @ files · ? on the side")
 	);
 }
 

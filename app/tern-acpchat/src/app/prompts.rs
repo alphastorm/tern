@@ -21,7 +21,7 @@ use crate::{
 	model::{self, Entry, Tone, User},
 	osc, prompt,
 	transcript::{Carry, End, now_ms},
-	view::dock::{Delivery, Queued},
+	view::dock::{Delivery, Promotion, Queued},
 };
 
 /// A steer the agent hasn't answered yet.
@@ -60,6 +60,15 @@ pub(super) fn enqueue(queue: &mut Vec<Queued>, prompt: Queued) {
 		Delivery::FollowUp => queue.len(),
 	};
 	queue.insert(at, prompt);
+}
+
+/// The name and arguments of a slash command, if the text starts with `/`.
+pub(super) fn slash(text: &str) -> Option<(&str, &str)> {
+	let command = text.strip_prefix('/')?;
+	let (name, arg) = command
+		.split_once(char::is_whitespace)
+		.unwrap_or((command, ""));
+	Some((name, arg.trim()))
 }
 
 /// Where a submission goes.
@@ -280,6 +289,9 @@ impl App {
 	/// Rejects a blank draft before taking it; empty Enter still controls the
 	/// queue.
 	pub(super) fn submit_draft(&mut self, ui: &mut Ui, delivery: Delivery) {
+		if self.hold_side_draft(&self.draft.composer.text) {
+			return;
+		}
 		if !self.draft.composer.text.is_empty()
 			&& self.draft.composer.text.trim().is_empty()
 			&& self.draft.composer.attachments().is_empty()
@@ -298,6 +310,7 @@ impl App {
 		let text = raw.trim();
 		if text.is_empty() && self.draft.composer.attachments().is_empty() {
 			if raw.is_empty()
+				&& self.draft.side.is_none()
 				&& delivery == Delivery::Interrupt
 				&& self.prompts.turn.is_some()
 				&& !self.prompts.queue.is_empty()
@@ -306,17 +319,41 @@ impl App {
 			}
 			return;
 		}
-		if self.command(ui, text) {
+		if self.command(ui, text) || self.follow_up(text) {
 			return;
 		}
-		let prompt = Queued {
+		let attachments = self.draft.composer.take_attachments();
+		self.deliver(ui, Queued {
 			text: text.to_owned(),
-			attachments: self.draft.composer.take_attachments(),
+			attachments,
 			delivery,
 			held: delivery == Delivery::Interrupt && self.held(text),
-		};
+			promotion: None,
+		});
+	}
+
+	/// Sends a side turn's text to its main chat, without touching the draft.
+	pub(super) fn submit_promotion(&mut self, ui: &mut Ui, text: String, promotion: Promotion) {
+		let queue = &self.prompts.queue;
+		if queue
+			.iter()
+			.chain(self.prompts.steering.iter().map(|steer| &steer.prompt))
+			.any(|q| q.promotion.as_ref() == Some(&promotion))
+		{
+			return;
+		}
+		self.deliver(ui, Queued {
+			text,
+			attachments: Vec::new(),
+			delivery: Delivery::Interrupt,
+			held: queue[..ahead(queue)].last().is_some_and(|q| q.held),
+			promotion: Some(promotion),
+		});
+	}
+
+	fn deliver(&mut self, ui: &mut Ui, prompt: Queued) {
 		let gate = Gate { held: prompt.held, ..self.gate() };
-		match gate.lane(delivery) {
+		match gate.lane(prompt.delivery) {
 			Lane::Steer => self.steer(prompt),
 			Lane::Interrupt => {
 				enqueue(&mut self.prompts.queue, prompt);
@@ -330,13 +367,15 @@ impl App {
 	/// Runs `text` when it is a local slash command; false when it goes to
 	/// the agent.
 	fn command(&mut self, ui: &mut Ui, text: &str) -> bool {
-		let Some(command) = text.strip_prefix('/') else {
-			return false;
-		};
-		let (name, arg) = command
-			.split_once(char::is_whitespace)
-			.unwrap_or((command, ""));
-		self.local(ui, name, arg.trim())
+		if let Some(question) = text.strip_prefix('?').filter(|_| self.antigravity()) {
+			let question = question.trim();
+			if question.is_empty() {
+				return self.local(ui, "help", "");
+			}
+			self.ask_aside(ui, question);
+			return true;
+		}
+		slash(text).is_some_and(|(name, arg)| self.local(ui, name, arg))
 	}
 
 	/// The state routing submissions and draining the queue.
@@ -437,6 +476,25 @@ impl App {
 		built
 	}
 
+	/// A side promotion is already composed: don't resolve paths or mentions.
+	fn build_queued(
+		&mut self,
+		text: &str,
+		attachments: Vec<Attachment>,
+		literal: bool,
+	) -> prompt::Prompt {
+		if literal {
+			prompt::Prompt {
+				blocks:  vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
+				images:  Vec::new(),
+				dropped: 0,
+				media:   Vec::new(),
+			}
+		} else {
+			self.build(text, attachments)
+		}
+	}
+
 	/// Sends `prompt` into the running turn: as `_session/steering`, which
 	/// the dock shows until the agent answers, or as another `session/prompt`
 	/// to an agent that steers with one.
@@ -448,7 +506,8 @@ impl App {
 			return self.prompt_into_turn(session, prompt);
 		}
 		// The images are kept to go with the text if it has to queue.
-		let built = self.build(&prompt.text, prompt.attachments.clone());
+		let built =
+			self.build_queued(&prompt.text, prompt.attachments.clone(), prompt.promotion.is_some());
 		if built.blocks.is_empty() {
 			return;
 		}
@@ -469,16 +528,17 @@ impl App {
 	/// its answer ([`App::prompting`]). Nothing is cancelled: the agent's
 	/// subagents and background tasks keep running.
 	fn prompt_into_turn(&mut self, session: acp::SessionId, prompt: Queued) {
-		let built = self.build(&prompt.text, prompt.attachments);
+		let built = self.build_queued(&prompt.text, prompt.attachments, prompt.promotion.is_some());
 		if built.blocks.is_empty() {
 			return;
 		}
-		self.transcript.steer_user(User {
+		self.record_steer(User {
 			attachments: built.media,
 			..User::live(prompt.text, built.images, now_ms())
 		});
 		let request = acp::PromptRequest::new(session, built.blocks);
 		self.request(acp::AGENT_METHOD_NAMES.session_prompt, &request, Pending::Prompt(None));
+		self.aside_sent(prompt.promotion.as_ref());
 		self.transcript.keep_files(request.prompt);
 	}
 
@@ -491,15 +551,22 @@ impl App {
 			return;
 		};
 		if taken(outcome) {
-			self.transcript.steer_user(User {
+			self.record_steer(User {
 				attachments: steer.media,
 				..User::live(steer.prompt.text, steer.images, now_ms())
 			});
 			self.transcript.keep_files(steer.sent);
+			self.aside_sent(steer.prompt.promotion.as_ref());
 		} else {
 			steer.requeue(&mut self.prompts.queue);
 		}
 		self.drain_queue(ui);
+	}
+
+	fn record_steer(&mut self, user: User) {
+		if let Some(from) = self.transcript.steer_user(user) {
+			self.keep_aside_anchors(from);
+		}
 	}
 
 	/// What goes ahead of `new` in a session that began without the
@@ -534,7 +601,8 @@ impl App {
 		let Some(session) = self.session.id.clone() else {
 			return;
 		};
-		let mut built = self.build(&prompt.text, prompt.attachments);
+		let mut built =
+			self.build_queued(&prompt.text, prompt.attachments, prompt.promotion.is_some());
 		if built.blocks.is_empty() {
 			return;
 		}
@@ -551,6 +619,7 @@ impl App {
 			&request,
 			Pending::Prompt(Some(prompt.text)),
 		);
+		self.aside_sent(prompt.promotion.as_ref());
 		self
 			.transcript
 			.keep_files(request.prompt.into_iter().skip(earlier));
@@ -594,7 +663,12 @@ impl App {
 	pub(super) fn drain_queue(&mut self, ui: &mut Ui) {
 		while self.gate().drains() && !self.prompts.queue.is_empty() {
 			let next = self.prompts.queue.remove(0);
-			if !self.command(ui, &next.text) {
+			let send = if let Some(promotion) = &next.promotion {
+				self.session.id.as_ref() == Some(&promotion.session)
+			} else {
+				!self.command(ui, &next.text)
+			};
+			if send {
 				self.prompt(ui, next);
 			}
 		}

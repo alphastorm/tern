@@ -1,22 +1,20 @@
-//! A side question's note, in the roles of omp's `/btw` notes
-//! (`omp.btw.note`): `btw` and the question over the answer, or folded to one
-//! line (`omp.btw.note.folded`).
+//! A side conversation in omp's `/btw` roles: `btw` and the first question
+//! above the answers, or a one-line disclosure when folded.
 
 use tern_sdk::ui::{self, Actions, MenuItem, Node, Span};
 
 use super::{Action, AsideAction};
 use crate::{
-	model::{Aside, AsideStatus},
+	model::{Aside, AsideStatus, SideTurn, offer},
 	msg::Msg,
 };
 
-/// Something the note offers: a tool in its corner, and an entry of its
-/// context and hold menus.
+/// An action in the note's menus, also shown in its header if it has an icon.
 struct Tool {
 	/// Its action name.
 	act:    &'static str,
 	/// Its icon.
-	icon:   &'static str,
+	icon:   Option<&'static str>,
 	/// Its name.
 	label:  String,
 	/// What it does.
@@ -26,30 +24,53 @@ struct Tool {
 impl Tool {
 	/// What `aside`'s note offers.
 	fn all(aside: &Aside) -> Vec<Self> {
-		let mut tools = Vec::with_capacity(3);
-		if !aside.answer.trim().is_empty() {
-			tools.push(Self {
-				act:    "btw-copy",
-				icon:   "copy",
-				label:  stencil_i18n::tr!("view_transcript.copy_reply").into_owned(),
-				action: AsideAction::Copy,
-			});
+		let mut tools = Vec::with_capacity(5);
+		let mut add = |act, icon, label: std::borrow::Cow<'static, str>, action| {
+			tools.push(Self { act, icon, label: label.into_owned(), action });
+		};
+		let answered = !aside.latest().answer.trim().is_empty();
+		if !aside.read_only {
+			if aside.status == AsideStatus::Live {
+				add("btw-stop", Some("stop"), stencil_i18n::tr!("view_dock.stop"), AsideAction::Stop);
+			} else {
+				if !aside.active {
+					add(
+						"btw-reply",
+						Some("corner-down-right"),
+						stencil_i18n::tr!("view_btw.follow_up"),
+						AsideAction::Talk,
+					);
+				}
+				if answered && !aside.latest().sent {
+					add(
+						"btw-steer",
+						Some("send"),
+						stencil_i18n::tr!("view_btw.steer"),
+						AsideAction::Steer,
+					);
+				}
+			}
 		}
-		if aside.status == AsideStatus::Live {
-			tools.push(Self {
-				act:    "btw-stop",
-				icon:   "stop",
-				label:  stencil_i18n::tr!("view_dock.stop").into_owned(),
-				action: AsideAction::Stop,
-			});
+		if answered {
+			add(
+				"btw-copy",
+				Some("copy"),
+				stencil_i18n::tr!("view_transcript.copy_reply"),
+				AsideAction::Copy,
+			);
+			if aside.turns.len() > 1 {
+				add(
+					"btw-copy-conversation",
+					None,
+					stencil_i18n::tr!("view_btw.copy_conversation"),
+					AsideAction::CopyAll,
+				);
+			}
 		}
-		if !aside.folded {
-			tools.push(Self {
-				act:    "btw-fold",
-				icon:   "x",
-				label:  stencil_i18n::tr!("view_btw.fold").into_owned(),
-				action: AsideAction::Fold(true),
-			});
+		if aside.folded {
+			add("btw-expand", None, stencil_i18n::tr!("view_btw.show"), AsideAction::Fold(false));
+		} else {
+			add("btw-fold", Some("chev"), stencil_i18n::tr!("view_btw.fold"), AsideAction::Fold(true));
 		}
 		tools
 	}
@@ -57,21 +78,26 @@ impl Tool {
 	/// The menus offering `tools`.
 	fn menus(tools: &[Self]) -> Actions {
 		tools.iter().fold(Actions::new(), |actions, tool| {
-			let item = MenuItem::new(tool.act, tool.label.as_str()).icon(tool.icon);
+			let mut item = MenuItem::new(tool.act, tool.label.as_str());
+			if let Some(icon) = tool.icon {
+				item = item.icon(icon);
+			}
 			actions.menu(item.clone()).hold(item)
 		})
 	}
 
 	/// Its icon in the note `entry`'s corner.
-	fn node(&self, entry: u64) -> Node<Msg> {
-		ui::icon(self.icon)
-			.key(self.act)
-			.role("omp.btw.note.tool")
-			.title(self.label.as_str())
-			.aria(self.label.as_str())
-			.actions(Actions::new().click(self.act))
-			.on_click(Msg::Transcript(Action::Aside(entry, self.action)))
-			.into()
+	fn node(&self, entry: u64) -> Option<Node<Msg>> {
+		Some(
+			ui::icon(self.icon?)
+				.key(self.act)
+				.role("omp.btw.note.tool")
+				.title(self.label.as_str())
+				.aria(self.label.as_str())
+				.actions(Actions::new().click(self.act))
+				.on_click(Msg::Transcript(Action::Aside(entry, self.action)))
+				.into(),
+		)
 	}
 }
 
@@ -79,6 +105,8 @@ impl Tool {
 pub fn node(aside: &Aside, entry: u64, key: &str) -> Node<Msg> {
 	let tools = Tool::all(aside);
 	let menus = Tool::menus(&tools);
+	let live = aside.status == AsideStatus::Live;
+	let question = aside.turns[0].question.trim();
 	let tag = || Span::new("btw").style("accent");
 	if aside.folded {
 		let open = Msg::Transcript(Action::Aside(entry, AsideAction::Fold(false)));
@@ -92,12 +120,17 @@ pub fn node(aside: &Aside, entry: u64, key: &str) -> Node<Msg> {
 			.on_click(open)
 			.child(ui::icon("chev-r").key("chev"))
 			.child(
-				ui::text([tag(), Span::new("  "), Span::new(aside.question.as_str())])
-					.key("topic")
-					.role("omp.btw.note.topic")
-					.truncate("end")
-					.lines(1u32),
-			);
+				ui::text([
+					tag(),
+					Span::new("  "),
+					Span::new(question.lines().next().unwrap_or_default()),
+				])
+				.key("topic")
+				.role("omp.btw.note.topic")
+				.truncate("end")
+				.lines(1u32),
+			)
+			.children(live.then(|| ui::spinner().key("spin")));
 		return tools
 			.iter()
 			.fold(row, |row, tool| {
@@ -105,7 +138,6 @@ pub fn node(aside: &Aside, entry: u64, key: &str) -> Node<Msg> {
 			})
 			.into();
 	}
-	let live = aside.status == AsideStatus::Live;
 	let mut note = ui::col()
 		.key(key)
 		.role("omp.btw.note")
@@ -117,34 +149,31 @@ pub fn node(aside: &Aside, entry: u64, key: &str) -> Node<Msg> {
 				.role("omp.btw.note.head")
 				.gap("sm")
 				.align("start")
+				.wrap(true)
 				.child(ui::text(tag()).key("tag").role("omp.btw.note.tag"))
 				.child(
-					ui::md(aside.question.as_str())
+					ui::md(question)
 						.key("question")
 						.role("omp.btw.note.question"),
 				)
 				.child(
 					ui::row()
 						.key("tools")
-						.role("omp.btw.note.tools")
+						.role("omp.btw.note.actions")
 						.gap("xs")
 						.align("center")
-						.children(tools.iter().map(|tool| tool.node(entry))),
+						.children(tools.iter().filter_map(|tool| tool.node(entry))),
 				),
 		);
 	for tool in &tools {
 		note = note.on_action(tool.act, Msg::Transcript(Action::Aside(entry, tool.action)));
 	}
-	let answer = aside.answer.trim();
-	if !answer.is_empty() {
-		note = note.child(
-			ui::col()
-				.key("turn")
-				.role("omp.btw.note.turn")
-				.gap("sm")
-				.child(ui::md(answer).key("answer").stream(live)),
-		);
-	}
+	let latest = aside.turns.len() - 1;
+	note = note.children(aside.turns.iter().enumerate().map(|(i, turn)| {
+		let current = i == latest;
+		let can_pass = current && !aside.read_only && !live && !turn.sent;
+		self::turn(turn, i, live && current, can_pass, entry, key)
+	}));
 	let status = |spans: Vec<Span>| {
 		ui::text(spans)
 			.key("status")
@@ -153,6 +182,12 @@ pub fn node(aside: &Aside, entry: u64, key: &str) -> Node<Msg> {
 	};
 	match &aside.status {
 		AsideStatus::Live => {
+			if aside.call.is_none()
+				&& aside.latest().answer.is_empty()
+				&& !aside.latest().thought.is_empty()
+			{
+				return note.into();
+			}
 			let doing = aside.call.as_ref().map_or_else(
 				|| stencil_i18n::tr!("view_transcript.thinking"),
 				|(_, title)| title.as_str().into(),
@@ -162,9 +197,13 @@ pub fn node(aside: &Aside, entry: u64, key: &str) -> Node<Msg> {
 				Span::new(format!(" {doing}")).style("accent"),
 			]));
 		},
-		AsideStatus::Done if answer.is_empty() => {
+		AsideStatus::Done if aside.latest().answer.trim().is_empty() => {
 			let none = stencil_i18n::tr!("view_tools_generic.no_output").into_owned();
 			note = note.child(status(vec![Span::new(none).style("muted")]));
+		},
+		AsideStatus::Done if aside.latest().sent => {
+			let sent = stencil_i18n::tr!("view_btw.sent").into_owned();
+			note = note.child(status(vec![Span::new(sent).style("success")]));
 		},
 		AsideStatus::Done => {},
 		AsideStatus::Stopped => {
@@ -181,4 +220,68 @@ pub fn node(aside: &Aside, entry: u64, key: &str) -> Node<Msg> {
 		},
 	}
 	note.into()
+}
+
+/// One turn: a follow-up question, the agent's thought and its answer.
+fn turn(
+	turn: &SideTurn,
+	i: usize,
+	live: bool,
+	can_pass: bool,
+	entry: u64,
+	card: &str,
+) -> Node<Msg> {
+	let key = format!("turn-{i}");
+	let mut col = ui::col()
+		.key(key.as_str())
+		.role("omp.btw.note.turn")
+		.gap("sm");
+	if i > 0 {
+		col = col.child(
+			ui::md(turn.question.as_str())
+				.key("question")
+				.role("omp.btw.followup"),
+		);
+	}
+	let answer = turn.answer.trim();
+	let thought = turn.thought.trim();
+	if !thought.is_empty() {
+		let thinking = live && answer.is_empty();
+		let (role, label) = if thinking {
+			("omp.thinking.live", stencil_i18n::tr!("view_transcript.thinking"))
+		} else {
+			("omp.thinking", stencil_i18n::tr!("view_transcript.thought"))
+		};
+		col = col.child(
+			ui::section()
+				.key("thinking")
+				.role(role)
+				.collapsible(true)
+				.collapsed(!thinking)
+				.head(format!("main.{card}.{key}.thinking.head"))
+				.child(ui::text(Span::new(label.into_owned()).style("muted")).key("head"))
+				.child(ui::md(thought).key("body").stream(thinking)),
+		);
+	}
+	let [before, pass] = offer(answer, &turn.question).unwrap_or([answer, ""]);
+	col = col.children((!before.is_empty()).then(|| ui::md(before).key("answer").stream(live)));
+	if !pass.is_empty() {
+		let mut offered = ui::col()
+			.key("offer")
+			.role("omp.btw.inject")
+			.gap("xs")
+			.child(ui::md(pass).key("text"));
+		if can_pass {
+			let send = stencil_i18n::tr!("view_btw.send_as_steer").into_owned();
+			offered = offered.child(
+				ui::text(Span::new(send).style("accent"))
+					.key("send")
+					.role("omp.btw.inject.action")
+					.actions(Actions::new().click("btw-pass"))
+					.on_click(Msg::Transcript(Action::Aside(entry, AsideAction::Pass))),
+			);
+		}
+		col = col.child(offered);
+	}
+	col.into()
 }

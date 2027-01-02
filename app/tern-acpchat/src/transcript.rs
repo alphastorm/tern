@@ -108,7 +108,7 @@ use stencil_image::Format;
 
 use crate::model::{
 	Aside, Attachment, Block, CardAction, Compaction, CompactionStatus, Entry, Failure, Notice,
-	PlanBody, PlanDoc, Thinking, Tokens, Tone, Tool, ToolStatus, Turn, TurnStatus, User,
+	PlanBody, PlanDoc, SideTurn, Thinking, Tokens, Tone, Tool, ToolStatus, Turn, TurnStatus, User,
 	assistant_only, meta_name, meta_parent,
 };
 
@@ -117,7 +117,7 @@ mod past;
 mod plans;
 mod relays;
 mod subagents;
-pub use context::Carry;
+pub use context::{Carry, MEDIA_MAX, size as media_size};
 pub use subagents::{ChildPart, Log, Observed};
 #[cfg(test)]
 mod tests;
@@ -624,10 +624,45 @@ impl Transcript {
 		self.push(Entry::News(Some(notes)));
 	}
 
-	/// Appends the note of side question `question`; its entry id.
-	pub fn push_aside(&mut self, question: String) -> u64 {
-		let index = self.push(Entry::Aside(Box::new(Aside::new(question))));
+	/// Appends the note of side question `turn`; its entry id. A replay
+	/// carries the main prompts in order even when it has no timestamps.
+	pub fn push_aside(&mut self, turn: SideTurn) -> u64 {
+		let after = self.items[self.session_start..]
+			.iter()
+			.filter(|item| matches!(item.entry, Entry::User(_)))
+			.count();
+		let index = self.push(Entry::Aside(Box::new(Aside::new(turn, after))));
 		self.items[index].id
+	}
+
+	/// Restores the side conversations in transcript order, before the next
+	/// main prompt after each one.
+	pub fn place_asides(&mut self, asides: impl IntoIterator<Item = Aside>) {
+		let mut index = self.session_start;
+		let mut prompts = 0;
+		for aside in asides {
+			while let Some(item) = self.items.get(index) {
+				if matches!(item.entry, Entry::User(_)) {
+					if prompts >= aside.after {
+						break;
+					}
+					prompts += 1;
+				}
+				index += 1;
+			}
+			self.insert(index, Entry::Aside(Box::new(aside)));
+			index += 1;
+		}
+	}
+
+	/// The open session's side conversations, oldest first.
+	pub fn asides(&self) -> impl DoubleEndedIterator<Item = (u64, &Aside)> {
+		self.items[self.session_start..]
+			.iter()
+			.filter_map(|item| match &item.entry {
+				Entry::Aside(aside) => Some((item.id, &**aside)),
+				_ => None,
+			})
 	}
 
 	/// The side question whose note has entry id `id`.
@@ -704,6 +739,12 @@ impl Transcript {
 			self.prior.clear();
 		}
 		self.items.truncate(keep);
+		for item in &mut self.items[self.session_start.min(keep)..] {
+			if let Entry::Aside(aside) = &mut item.entry {
+				aside.read_only = true;
+				item.rev += 1;
+			}
+		}
 		self.rewind_prefix = self.items.len();
 		self.session_start = self.items.len();
 		self.live = None;
@@ -859,21 +900,28 @@ impl Transcript {
 	/// part before becomes a segment whose calls keep taking their updates,
 	/// the part after is the live turn (started when the turn did, so its
 	/// footer covers the whole turn). With no live turn it is only the user
-	/// card.
-	pub fn steer_user(&mut self, user: User) {
+	/// card. Returns the start of the entries whose side-card anchors shifted.
+	pub fn steer_user(&mut self, user: User) -> Option<usize> {
 		let now = user.at;
 		let user = Entry::User(user);
 		let Some(index) = self.live else {
 			self.push(user);
-			return;
+			return None;
 		};
-		let Some(Item { entry: Entry::Turn(turn), rev, .. }) = self.items.get_mut(index) else {
-			return;
+		let Item { entry: Entry::Turn(turn), rev, .. } = self.items.get_mut(index)? else {
+			return None;
 		};
 		if turn.blocks.is_empty() && turn.nested.is_empty() {
 			// Nothing streamed yet: the card goes before the live turn.
+			let mut shifted = false;
+			for item in &mut self.items[index + 1..] {
+				if let Entry::Aside(aside) = &mut item.entry {
+					aside.after += 1;
+					shifted = true;
+				}
+			}
 			self.insert(index, user);
-			return;
+			return shifted.then_some(index + 1);
 		}
 		*rev += 1;
 		end_thinking(turn, now);
@@ -885,6 +933,7 @@ impl Transcript {
 		let mut next = Turn::new(TurnStatus::Live, started);
 		next.first = first;
 		self.live = Some(self.push(Entry::Turn(Box::new(next))));
+		None
 	}
 
 	/// Inserts `entry` at `index`, moving the entries from there down (and

@@ -4,6 +4,7 @@
 
 use std::{borrow::Cow, iter::Sum};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stencil_acp::{acp, ext, news::Notes};
 
@@ -141,45 +142,171 @@ pub enum AsideStatus {
 	Failed(String),
 }
 
-/// A side question and its answer, shown where it was asked.
-#[derive(Clone, Debug)]
-pub struct Aside {
+/// A question and its answer in a side conversation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SideTurn {
 	/// What the user asked.
 	pub question: String,
 	/// The answer so far (Markdown).
 	pub answer:   String,
+	/// What the agent thought, only while the chat is open.
+	#[serde(skip)]
+	pub thought:  String,
+	/// Screenshots available in the open pane for later forks.
+	#[serde(skip)]
+	pub images:   Vec<acp::ImageContent>,
+	/// The user sent this turn or its offer to the main chat.
+	#[serde(default)]
+	pub sent:     bool,
+}
+
+/// A conversation on the side, shown where it began.
+#[derive(Clone, Debug)]
+pub struct Aside {
+	/// The first fork's session id, stable across panes and reloads.
+	pub id:        Option<acp::SessionId>,
+	/// How many main prompts in this session preceded it.
+	pub after:     usize,
+	/// Its first question and any follow-ups.
+	pub turns:     Vec<SideTurn>,
 	/// The call it runs: its id and title.
-	pub call:     Option<(String, String)>,
+	pub call:      Option<(String, String)>,
 	/// A call came after the last text: the next one is its own paragraph.
-	pub split:    bool,
-	/// How it went.
-	pub status:   AsideStatus,
+	pub split:     bool,
+	/// How the latest turn went.
+	pub status:    AsideStatus,
 	/// Folded to one line.
-	pub folded:   bool,
+	pub folded:    bool,
+	/// The next message goes to this side conversation.
+	pub active:    bool,
+	/// The original session is no longer open.
+	pub read_only: bool,
 }
 
 impl Aside {
-	/// `question`, just asked.
-	pub const fn new(question: String) -> Self {
-		Self {
-			question,
-			answer: String::new(),
+	/// A conversation with its first turn just beginning.
+	pub fn new(turn: SideTurn, after: usize) -> Self {
+		let mut aside = Self {
+			id: None,
+			after,
+			turns: vec![turn],
 			call: None,
 			split: false,
 			status: AsideStatus::Live,
 			folded: false,
+			active: false,
+			read_only: false,
+		};
+		aside.trim_images();
+		aside
+	}
+
+	/// The latest turn.
+	pub fn latest(&self) -> &SideTurn {
+		self.turns.last().expect("a side conversation has a turn")
+	}
+
+	/// The latest turn, while it is being updated.
+	pub fn latest_mut(&mut self) -> &mut SideTurn {
+		self
+			.turns
+			.last_mut()
+			.expect("a side conversation has a turn")
+	}
+
+	/// Starts a new turn in this conversation.
+	pub fn follow_up(&mut self, turn: SideTurn) {
+		let has_images = !turn.images.is_empty();
+		self.turns.push(turn);
+		if has_images {
+			self.trim_images();
+		}
+		self.call = None;
+		self.split = false;
+		self.status = AsideStatus::Live;
+		self.folded = false;
+	}
+
+	/// Keep the newest images up to the same byte budget as a main rewind.
+	fn trim_images(&mut self) {
+		let mut room = crate::transcript::MEDIA_MAX;
+		for turn in self.turns.iter_mut().rev() {
+			turn.images.retain(|image| {
+				let Some(left) = room.checked_sub(image.data.len()) else {
+					return false;
+				};
+				room = left;
+				true
+			});
 		}
 	}
 
 	/// Appends `text` to the answer.
 	pub fn say(&mut self, text: &str) {
-		if std::mem::take(&mut self.split) && !self.answer.is_empty() {
-			self.answer.truncate(self.answer.trim_end().len());
-			self.answer.push_str("\n\n");
-		}
+		let split = std::mem::take(&mut self.split);
 		self.call = None;
-		self.answer.push_str(text);
+		let answer = &mut self.latest_mut().answer;
+		if split && !answer.is_empty() {
+			answer.truncate(answer.trim_end().len());
+			answer.push_str("\n\n");
+		}
+		answer.push_str(text);
 	}
+
+	/// The side turns as text, for a fresh fork or a steer to main.
+	pub fn text(&self) -> String {
+		use std::fmt::Write as _;
+
+		let mut text = String::new();
+		for turn in &self.turns {
+			if !text.is_empty() {
+				text.push_str("\n\n");
+			}
+			let _ = write!(text, "Q: {}", turn.question.trim());
+			let answer = turn.answer.trim();
+			if !answer.is_empty() {
+				let _ = write!(text, "\n\nA: {answer}");
+			}
+		}
+		text
+	}
+}
+
+/// The reply and a final offer outside Markdown code. A self-closing
+/// `<inject/>` offers the question as written.
+pub fn offer<'a>(answer: &'a str, question: &'a str) -> Option<[&'a str; 2]> {
+	use pulldown_cmark::{Event, Parser, Tag};
+
+	let answer = answer.trim_end();
+	let close = "</inject>";
+	let (before, pass, end) = if let Some(body) = answer.strip_suffix(close) {
+		let (before, pass) = body.rsplit_once("<inject>")?;
+		(before, pass, body.len())
+	} else {
+		let (before, suffix) = answer.rsplit_once("<inject")?;
+		if suffix.trim_start() != "/>" {
+			return None;
+		}
+		(before, question, before.len())
+	};
+	let pass = pass.trim();
+	let start = before.len();
+	let escaped = |at| {
+		!answer.as_bytes()[..at]
+			.iter()
+			.rev()
+			.take_while(|&&byte| byte == b'\\')
+			.count()
+			.is_multiple_of(2)
+	};
+	if pass.is_empty() || escaped(start) || escaped(end) {
+		return None;
+	}
+	let in_code = Parser::new(answer).into_offset_iter().any(|(event, span)| {
+		matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_)))
+			&& (span.contains(&start) || span.contains(&end))
+	});
+	(!in_code).then_some([before.trim_end(), pass])
 }
 
 /// A user prompt.

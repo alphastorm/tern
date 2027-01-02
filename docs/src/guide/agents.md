@@ -116,11 +116,18 @@ fold into dots. Claude Code and Codex stream the work over ACP; for
 Antigravity, Tern reads the child transcripts, and the pictures the children
 looked at, saved on the machine running the chat.
 
-In **Antigravity** chats, type `/btw` and a question to ask it on the side,
-even while a turn runs. A copy of the session answers in a note where you
-asked, with the chat's model and settings; the chat itself never sees the
-question or the answer. Tool calls that would need your approval are denied.
-Each question starts from the chat as it is, not from earlier side questions.
+In **Antigravity** chats, type `/btw` and a question (or `?` followed by the
+question) to ask it on the side, even while a turn runs. A copy of the session
+answers in a card where you asked, with the chat's model and settings. Tool
+calls that would need your approval are denied.
+
+Use **Follow up in this thread** on the card, or `/btw` by itself to continue
+the most recent side chat. The composer changes color while it sends to that
+card. Press Esc or click its mode chip to go back to the main chat. The main
+chat doesn't see the side conversation unless you choose **Steer with this**
+or send an instruction that the answer offers to pass on. Answered side
+chats are folded in their original places when you reopen the chat.
+
 When Antigravity can't copy the session (an old version, or a chat that ran
 subagents), Tern says so and sends nothing to the chat.
 

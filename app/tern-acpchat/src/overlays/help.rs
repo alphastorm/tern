@@ -59,15 +59,17 @@ pub struct Help {
 	agent:    String,
 	/// How many of `commands` are local.
 	local:    usize,
+	/// `?` starts a question on the side.
+	side:     bool,
 }
 
 impl Help {
 	/// The sheet listing `local` commands and `agent`'s.
-	pub fn new(local: Vec<Command>, agent: &str, theirs: Vec<Command>) -> Self {
+	pub fn new(local: Vec<Command>, agent: &str, theirs: Vec<Command>, side: bool) -> Self {
 		let count = local.len();
 		let mut commands = local;
 		commands.extend(theirs);
-		Self { commands, agent: agent.to_owned(), local: count }
+		Self { commands, agent: agent.to_owned(), local: count, side }
 	}
 }
 
@@ -90,7 +92,7 @@ impl Overlay for Help {
 
 	fn node(&self, _id: &str) -> Node<Msg> {
 		let keys = HOTKEYS.iter().map(|(id, title, rows)| {
-			let rows = rows
+			let mut rows: Vec<_> = rows
 				.iter()
 				.enumerate()
 				.map(|(i, (keys, action))| {
@@ -101,9 +103,17 @@ impl Overlay for Help {
 						}
 						spans.push(json!({"s": "key", "t": k}));
 					}
+					if self.side && *keys == ["?"] {
+						spans.push(json!({"s": "key", "t": "enter"}));
+					}
 					json!({"id": i.to_string(), "cells": {"keys": spans, "action": [{"t": stencil_i18n::tr!(action)}]}})
 				})
 				.collect();
+			if self.side && *id == "Editing" {
+				let ask = stencil_i18n::tr!("commands.btw");
+				let keys = json!([{"s": "key", "t": "?"}, {"s": "dim", "t": " …"}]);
+				rows.push(json!({"id": "side", "cells": {"keys": keys, "action": [{"t": ask}]}}));
+			}
 			ui::section()
 				.head(stencil_i18n::tr!(*title).into_owned())
 				.key(format!("keys-{id}"))

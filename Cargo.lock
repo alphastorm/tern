@@ -10025,6 +10025,7 @@ dependencies = [
  "onig",
  "parking_lot",
  "prost",
+ "pulldown-cmark",
  "regex",
  "rusqlite",
  "serde",
