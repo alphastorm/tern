@@ -212,6 +212,9 @@ pub fn key(id: &str) -> String {
 
 /// The `tool` node of one call.
 pub fn node(tool: &Tool, cx: &Cx<'_>) -> Node<Msg> {
+	if let Some(artifact) = &tool.artifact {
+		return artifact_row(tool, artifact);
+	}
 	let mut card = match tool.name.as_str() {
 		"bash" => shell::bash(tool, cx),
 		"proc" => shell::proc(tool, cx),
@@ -254,6 +257,58 @@ pub fn node(tool: &Tool, cx: &Cx<'_>) -> Node<Msg> {
 		took:    tool.took,
 	};
 	finish(card, &head, cx)
+}
+
+fn artifact_row(tool: &Tool, artifact: &crate::agy::artifact::Artifact) -> Node<Msg> {
+	use stencil_i18n::tr;
+
+	let mut head = ui::row()
+		.key("head")
+		.gap("sm")
+		.align("center")
+		.child(ui::icon("file").key("icon"))
+		.child(
+			ui::text(Span::new(artifact.label()).style("strong"))
+				.key("kind")
+				.shrink(0.0),
+		)
+		.child(
+			ui::text(artifact.title())
+				.key("title")
+				.wrap("none")
+				.truncate("end")
+				.grow(1.0),
+		);
+	if let Some(outline) = &artifact.outline {
+		let count = tr!("counts.lines", count = outline.lines);
+		head = head.child(
+			ui::text(Span::new(count).style("muted"))
+				.key("lines")
+				.shrink(0.0),
+		);
+	}
+	if artifact.approved {
+		head = head.child(
+			ui::text(Span::new(tr!("artifact.approved")).style("success"))
+				.key("approved")
+				.shrink(0.0),
+		);
+	}
+	let mut row = ui::col()
+		.key(key(&tool.id))
+		.role("agy.artifact")
+		.gap("xs")
+		.on_click(Msg::Transcript(Action::Artifact(tool.id.clone())))
+		.child(head.child(ui::icon("chev-r").key("chev").tone("muted")));
+	if !artifact.summary.is_empty() {
+		row = row.child(
+			ui::text(Span::new(&artifact.summary).style("muted"))
+				.key("summary")
+				.wrap("word")
+				.lines(3u32),
+		);
+	}
+	row.into()
 }
 
 /// One node for a run of consecutive file reads (omp's read group): keyed by

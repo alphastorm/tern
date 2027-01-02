@@ -42,6 +42,7 @@ mod btw;
 mod history;
 mod news;
 mod picks;
+mod reviews;
 mod selection;
 
 /// `name` with modifiers (`"ctrl+r"`, `"shift+tab"`, a typed `"?"`).
@@ -400,6 +401,7 @@ fn steer(prompt: Queued, before: usize) -> Steer {
 fn queued(text: &str) -> Queued {
 	Queued {
 		text:        text.to_owned(),
+		review:      None,
 		attachments: Vec::new(),
 		delivery:    Delivery::Interrupt,
 		held:        false,
@@ -1095,7 +1097,7 @@ impl Chat {
 		let sf = tern
 			.open(SurfaceOptions::inline().id(SURFACE))
 			.expect("the surface");
-		let mut ui = Ui { tern, sf, focus: None };
+		let mut ui = Ui { tern, sf, focus: None, reviewing: false };
 		let mut app = App::new(launch, Options::new().record(None), &mut ui);
 		// Not whatever Antigravity settings this machine has.
 		app.home = None;
@@ -1171,7 +1173,10 @@ impl Chat {
 	/// The agent answers the prompt sent as `text` (`None`: the steer) with
 	/// `result`.
 	fn answer(&mut self, text: Option<&str>, result: Result<Value, RpcError>) {
-		self.reply(|p| matches!(p, Pending::Prompt(t) if t.as_deref() == text), result);
+		self.reply(
+			|p| matches!(p, Pending::Prompt(t) if t.as_ref().map(|p| p.text.as_str()) == text),
+			result,
+		);
 	}
 
 	/// The agent streams `text` into its reply.

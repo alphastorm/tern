@@ -12,11 +12,11 @@ use stencil_acp::{
 
 use super::{
 	App, Status, Turn, Ui,
-	requests::{Cancel, Pending},
+	requests::{Cancel, Pending, RetryPrompt},
 	sign_in::auth_need,
 };
 use crate::{
-	agy,
+	agy::{self, artifact::ReviewReply},
 	composer::Attachment,
 	model::{self, Entry, Tone, User},
 	osc, prompt,
@@ -243,7 +243,13 @@ impl App {
 	/// the last turn settled; cleared once none of those remain (a sheet
 	/// opened before any turn was answered).
 	pub(super) fn sync_status(&mut self, ui: &mut Ui) {
-		let blocker = self.requests.blocker();
+		let review = self
+			.plan_open()
+			.then(|| stencil_i18n::tr!("artifact.question"));
+		let blocker = self
+			.requests
+			.blocker()
+			.or_else(|| review.as_deref().map(|text| (osc::Kind::Question, text)));
 		let Some((state, kind, msg)) =
 			run_status(blocker, self.prompts.turn.is_some(), self.status.settled.as_ref())
 		else {
@@ -309,14 +315,32 @@ impl App {
 		if self.command(ui, text) {
 			return;
 		}
-		let prompt = Queued {
+		let attachments = self.draft.composer.take_attachments();
+		self.deliver(ui, Queued {
 			text: text.to_owned(),
-			attachments: self.draft.composer.take_attachments(),
+			review: None,
+			attachments,
 			delivery,
 			held: delivery == Delivery::Interrupt && self.held(text),
+		});
+	}
+
+	pub(super) fn send_review(&mut self, ui: &mut Ui, text: String, review: ReviewReply) {
+		self.deliver(ui, Queued {
+			held: self.held(&text),
+			text,
+			review: Some(review),
+			attachments: Vec::new(),
+			delivery: Delivery::Interrupt,
+		});
+	}
+
+	fn deliver(&mut self, ui: &mut Ui, prompt: Queued) {
+		let Some(prompt) = self.review_submission(prompt) else {
+			return;
 		};
 		let gate = Gate { held: prompt.held, ..self.gate() };
-		match gate.lane(delivery) {
+		match gate.lane(prompt.delivery) {
 			Lane::Steer => self.steer(prompt),
 			Lane::Interrupt => {
 				enqueue(&mut self.prompts.queue, prompt);
@@ -325,6 +349,18 @@ impl App {
 			Lane::Queue => enqueue(&mut self.prompts.queue, prompt),
 			Lane::Prompt => self.prompt(ui, prompt),
 		}
+	}
+
+	fn review_submission(&mut self, prompt: Queued) -> Option<Queued> {
+		if let Some(review) = &prompt.review
+			&& self.current_review(&review.target).is_none()
+		{
+			if !review.approve {
+				self.keep_review_comments(prompt.text);
+			}
+			return None;
+		}
+		Some(prompt)
 	}
 
 	/// Runs `text` when it is a local slash command; false when it goes to
@@ -437,6 +473,19 @@ impl App {
 		built
 	}
 
+	fn build_queued(
+		&mut self,
+		text: &str,
+		attachments: Vec<Attachment>,
+		literal: bool,
+	) -> prompt::Prompt {
+		if literal {
+			prompt::Prompt::text(text)
+		} else {
+			self.build(text, attachments)
+		}
+	}
+
 	/// Sends `prompt` into the running turn: as `_session/steering`, which
 	/// the dock shows until the agent answers, or as another `session/prompt`
 	/// to an agent that steers with one.
@@ -448,7 +497,8 @@ impl App {
 			return self.prompt_into_turn(session, prompt);
 		}
 		// The images are kept to go with the text if it has to queue.
-		let built = self.build(&prompt.text, prompt.attachments.clone());
+		let built =
+			self.build_queued(&prompt.text, prompt.attachments.clone(), prompt.review.is_some());
 		if built.blocks.is_empty() {
 			return;
 		}
@@ -469,16 +519,21 @@ impl App {
 	/// its answer ([`App::prompting`]). Nothing is cancelled: the agent's
 	/// subagents and background tasks keep running.
 	fn prompt_into_turn(&mut self, session: acp::SessionId, prompt: Queued) {
-		let built = self.build(&prompt.text, prompt.attachments);
+		let built = self.build_queued(&prompt.text, prompt.attachments, prompt.review.is_some());
 		if built.blocks.is_empty() {
 			return;
 		}
+		let retry = prompt.review.map(|review| RetryPrompt {
+			text:    prompt.text.clone(),
+			review:  Some(review),
+			steered: true,
+		});
 		self.transcript.steer_user(User {
 			attachments: built.media,
 			..User::live(prompt.text, built.images, now_ms())
 		});
 		let request = acp::PromptRequest::new(session, built.blocks);
-		self.request(acp::AGENT_METHOD_NAMES.session_prompt, &request, Pending::Prompt(None));
+		self.request(acp::AGENT_METHOD_NAMES.session_prompt, &request, Pending::Prompt(retry));
 		self.transcript.keep_files(request.prompt);
 	}
 
@@ -534,7 +589,7 @@ impl App {
 		let Some(session) = self.session.id.clone() else {
 			return;
 		};
-		let mut built = self.build(&prompt.text, prompt.attachments);
+		let mut built = self.build_queued(&prompt.text, prompt.attachments, prompt.review.is_some());
 		if built.blocks.is_empty() {
 			return;
 		}
@@ -549,7 +604,11 @@ impl App {
 		self.request(
 			acp::AGENT_METHOD_NAMES.session_prompt,
 			&request,
-			Pending::Prompt(Some(prompt.text)),
+			Pending::Prompt(Some(RetryPrompt {
+				text:    prompt.text,
+				review:  prompt.review,
+				steered: false,
+			})),
 		);
 		self
 			.transcript
@@ -571,6 +630,9 @@ impl App {
 		let preempted = self.prompts.turn.take().is_some_and(|t| t.preempted);
 		let end = if preempted { preempted_end(end) } else { end };
 		let answered = matches!(end, End::Response(_));
+		if matches!(&end, End::Response(result) if result["stopReason"] == "end_turn") {
+			self.review_plan();
+		}
 		self.status.settled = Some(settled_of(&end));
 		self.transcript.end_turn(end, now_ms());
 		ui.raw(osc::IDLE);
@@ -594,7 +656,10 @@ impl App {
 	pub(super) fn drain_queue(&mut self, ui: &mut Ui) {
 		while self.gate().drains() && !self.prompts.queue.is_empty() {
 			let next = self.prompts.queue.remove(0);
-			if !self.command(ui, &next.text) {
+			let Some(next) = self.review_submission(next) else {
+				continue;
+			};
+			if next.review.is_some() || !self.command(ui, &next.text) {
 				self.prompt(ui, next);
 			}
 		}

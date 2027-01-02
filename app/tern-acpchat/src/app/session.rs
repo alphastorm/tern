@@ -600,6 +600,7 @@ impl App {
 			return self.renew(Renewal { place: self.here(), home: None });
 		}
 		self.stop_asides();
+		self.close_reviews();
 		// Picking another session replaces the replay. A late answer to the
 		// previous pick must neither adopt it nor roll back the new replay.
 		if self.session.opening.is_some() {
@@ -682,7 +683,14 @@ impl App {
 	/// Brings back the conversation set aside for reopening `id`, which the
 	/// agent refused; the place the chat was to move to, when elsewhere.
 	fn undo_reopen(&mut self, id: &acp::SessionId) -> Option<Place> {
-		self.session.opening.take_if(|opening| opening == id);
+		if self
+			.session
+			.opening
+			.take_if(|opening| opening == id)
+			.is_some()
+		{
+			self.close_reviews();
+		}
 		let moving = self.session.moving.take_if(|(session, _)| session == id);
 		if let Some(kept) = self.session.kept.take() {
 			self.transcript.put_back(kept);
@@ -856,6 +864,12 @@ impl App {
 		let copied = !self.session.started && matches!(self.launch.start, Start::Fork(_));
 		let unsaved = selection.is_none() || copied;
 		let replayed = reopened && self.agent.caps().is_some_and(|c| c.load_session);
+		if replayed || self.session.id.as_ref() != Some(&id) {
+			self.session.review_at = self.session.doc_rev;
+		}
+		if !replayed && self.session.id.as_ref().is_some_and(|old| *old != id) {
+			self.close_reviews();
+		}
 		self.session.opening = None;
 		if self.agy() && self.session.id.is_some() {
 			// Keep the other chat's outstanding picks for its saved choice.
@@ -874,6 +888,10 @@ impl App {
 			self.transcript.forget_observed();
 		}
 		if let Some(old) = self.session.id.take_if(|old| *old != id) {
+			if !replayed {
+				self.transcript.forget_artifacts();
+			}
+			self.retain_review_on_switch(&id);
 			self.prompts.claude = super::ClaudeCycle::default();
 			self.stop_asides();
 			self.close_session(old);
@@ -904,6 +922,9 @@ impl App {
 				agy::history::read(home, &id.0, self.wake()).map(|records| (id.clone(), records));
 		}
 		self.session.id = Some(id);
+		if replayed && self.session.past.is_none() {
+			self.preview_artifacts();
+		}
 		self.sign_in.signed_out = false;
 		self.index_session(None);
 		self.ask_quota();
@@ -938,6 +959,7 @@ impl App {
 				if model_found {
 					self.prompts.queue.insert(0, Queued {
 						text,
+						review: None,
 						attachments: Vec::new(),
 						delivery: Delivery::Interrupt,
 						held: false,

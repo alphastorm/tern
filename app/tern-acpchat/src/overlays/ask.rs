@@ -1127,7 +1127,7 @@ impl Overlay for Ask {
 				self.row(&item);
 				Step::Stay
 			},
-			Action::Level(_) => Step::Stay,
+			Action::Level(_) | Action::Comment(_) => Step::Stay,
 		}
 	}
 }

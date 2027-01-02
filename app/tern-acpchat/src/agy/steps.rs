@@ -134,9 +134,9 @@ impl Progress {
 /// A tool requested in a planner response, in result order.
 #[derive(Debug, Deserialize)]
 pub struct Call {
-	name: String,
+	pub(super) name: String,
 	#[serde(default, deserialize_with = "arguments")]
-	args: Map<String, Value>,
+	pub(super) args: Map<String, Value>,
 }
 
 /// The pictures among a result's `media`. Videos and anything unknown are

@@ -18,6 +18,7 @@ use stencil_thread::{Builder, Qos, Wake};
 
 use crate::{config::select_of, model::ToolStatus};
 
+pub mod artifact;
 pub mod history;
 pub(crate) mod quota;
 mod steps;
@@ -464,14 +465,18 @@ fn link_deliveries(root: &Path, parent: &str, session: &str, steps: &mut [Step])
 	}
 }
 
+fn transcript_log(root: &Path, session: &str) -> io::Result<PathBuf> {
+	Ok(directory(root.to_owned(), &["brain", session, ".system_generated", "logs"])?
+		.join("transcript_full.jsonl"))
+}
+
 /// One bounded batch of the full log (`transcript.jsonl` beside it cuts long
 /// arguments and results short). Keep the cursor before a partial final line
 /// until agy appends its newline, including when a UTF-8 character is split
 /// across writes. A line longer than a batch is skipped whole, so the steps
 /// after it still arrive.
 fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> io::Result<bool> {
-	let path = directory(root.to_owned(), &["brain", session, ".system_generated", "logs"])?
-		.join("transcript_full.jsonl");
+	let path = transcript_log(root, session)?;
 	let meta = path.symlink_metadata()?;
 	if !meta.is_file() || meta.len() < *offset || meta.len() == 0 {
 		return Err(io::ErrorKind::InvalidData.into());
@@ -479,7 +484,7 @@ fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> 
 	if meta.len() == *offset {
 		return Ok(false);
 	}
-	let mut file = File::open(path)?;
+	let mut file = stencil_os::fs::open_no_follow(&path, File::options().read(true))?;
 	file.seek(SeekFrom::Start(*offset))?;
 	let mut reader = BufReader::new(file);
 	let mut line = Vec::new();

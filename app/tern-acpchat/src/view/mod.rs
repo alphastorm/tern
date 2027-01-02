@@ -57,6 +57,8 @@ pub enum Action {
 	Copy(usize),
 	/// The user card at this entry index asked to rewind to its prompt.
 	Edit(usize),
+	/// A plan or report row asked to open its document.
+	Artifact(String),
 	/// The turn footer's Copy: the reply of the turn entry with this id.
 	CopyReply(u64),
 	/// A button on a transcript card.

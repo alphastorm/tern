@@ -694,6 +694,9 @@ pub struct Tool {
 	/// A state note the card shows (`disconnected`: a subagent whose session
 	/// ended without a result, `needs input`: one waiting for the user).
 	pub note:       Option<&'static str>,
+
+	/// A successful Antigravity write meant for the user.
+	pub(crate) artifact: Option<Box<crate::agy::artifact::Artifact>>,
 }
 
 impl Tool {
@@ -720,6 +723,7 @@ impl Tool {
 			term: None,
 			images: Vec::new(),
 			note: None,
+			artifact: None,
 		}
 	}
 

@@ -342,6 +342,7 @@ impl App {
 				}
 			},
 			Msg::Transcript(view::Action::Edit(index)) => self.rewind(index),
+			Msg::Transcript(view::Action::Artifact(id)) => self.open_artifact(id),
 			Msg::Transcript(view::Action::Card(action)) => self.card(action),
 			Msg::Transcript(view::Action::Aside(note, action)) => self.aside_action(ui, note, action),
 			Msg::Dock(action) => self.dock(ui, action),
@@ -520,10 +521,13 @@ impl App {
 			Effect::NotSignedIn => {
 				self.abandon(|p| matches!(p, Pending::Authenticate));
 				self.sign_in.signed_out = true;
-				if let Some(text) = self.sign_in.resend.take()
+				if let Some(prompt) = self
+					.sign_in
+					.resend
+					.take_if(|prompt| prompt.review.is_none())
 					&& self.draft.composer.text.is_empty()
 				{
-					self.draft.composer.set(text, None);
+					self.draft.composer.set(prompt.text, None);
 				}
 				self.transcript.error(
 					stencil_i18n::tr!("app_input.not_signed_in").into_owned(),
@@ -573,6 +577,13 @@ impl App {
 			Effect::NewSession => self.new_session(),
 			Effect::Switch(target) => self.leave.exit = Some(Exit::Switch(target)),
 			Effect::Rewind(entry) => self.rewind(entry),
+			Effect::Artifact(id) => self.open_artifact(id),
+			Effect::Review(target, comments) => self.finish_review(ui, target, comments),
+			Effect::Scroll(id, by) => {
+				if let Err(err) = ui.tern.scroll(ui.sf, &id, by) {
+					tracing::warn!(%err, "scrolling the document failed");
+				}
+			},
 			Effect::Open(overlay) => self.overlays.open(overlay),
 			Effect::Respond { id, result } => {
 				if let Some(Sheet::Plan { tool_call }) = self.requests.take_sheet(&id) {

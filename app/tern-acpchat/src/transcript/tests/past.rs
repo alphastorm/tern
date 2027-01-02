@@ -72,19 +72,22 @@ fn a_replayed_chat_shows_the_times_and_tokens_of_its_steps() {
 	};
 	let sent = |t: &Transcript| with_role_in(&render(t), "omp.user.time").len();
 	assert_eq!((footers(&t), sent(&t)), (0, 0));
-	t.date_replay(&[
-		record(0, Kind::Prompt, 1_000, 1_000),
-		record(1, Kind::Reply, 1_100, 2_000),
-		record(2, Kind::Other, 2_000, 2_000),
-		record(3, Kind::Reply, 2_500, 4_000),
-		record(4, Kind::Prompt, 10_000, 10_000),
-		record(5, Kind::Reply, 10_100, 11_000),
-		Record { call: "call".to_owned(), ..record(6, Kind::Other, 11_000, 11_500) },
-		record(7, Kind::Prompt, 20_000, 20_000),
-		record(8, Kind::Prompt, 30_000, 30_000),
-		record(9, Kind::Reply, 30_100, 33_000),
-		record(10, Kind::Prompt, 40_000, 40_000),
-	]);
+	t.date_replay(
+		&[
+			record(0, Kind::Prompt, 1_000, 1_000),
+			record(1, Kind::Reply, 1_100, 2_000),
+			record(2, Kind::Other, 2_000, 2_000),
+			record(3, Kind::Reply, 2_500, 4_000),
+			record(4, Kind::Prompt, 10_000, 10_000),
+			record(5, Kind::Reply, 10_100, 11_000),
+			Record { call: "call".to_owned(), ..record(6, Kind::Other, 11_000, 11_500) },
+			record(7, Kind::Prompt, 20_000, 20_000),
+			record(8, Kind::Prompt, 30_000, 30_000),
+			record(9, Kind::Reply, 30_100, 33_000),
+			record(10, Kind::Prompt, 40_000, 40_000),
+		],
+		Vec::new(),
+	);
 	assert_eq!(times(&t), [
 		(1_000, None, None),
 		(1_000, Some(3_000), Some(22)),
@@ -111,17 +114,17 @@ fn records_never_date_a_message_they_are_not_of() {
 	];
 	let first = [(1_000, None, None), (1_000, Some(1_000), Some(11))];
 	let mut t = replay([asked("first"), replied(1, "One."), asked("second")]);
-	t.date_replay(&records);
+	t.date_replay(&records, Vec::new());
 	assert_eq!(times(&t), [first[0], first[1], (10_000, None, None)]);
 
 	let mut t = replay([asked("first"), replied(1, "One.")]);
 	t.submit("new", 0, 95_000);
 	apply(&mut t, replied(3, "Two."), 96_000);
-	t.date_replay(&records);
+	t.date_replay(&records, Vec::new());
 	assert_eq!(times(&t), [first[0], first[1], (95_000, None, None), (95_000, None, None)]);
 
 	// A reply without an id of agy's.
 	let mut t = replay([asked("first"), said("One.")]);
-	t.date_replay(&records);
+	t.date_replay(&records, Vec::new());
 	assert_eq!(times(&t)[1], (90_000, Some(0), None));
 }

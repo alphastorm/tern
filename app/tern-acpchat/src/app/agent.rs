@@ -412,6 +412,7 @@ impl App {
 	/// Leaves: the progress ring, the program status and paste reports off,
 	/// TSP closed, then the agent stopped.
 	pub(super) fn quit(mut self, mut ui: Ui, exit: Exit) -> Exit {
+		ui.reviewing(false);
 		ui.raw(osc::IDLE);
 		self.status.clear(&mut ui);
 		// Clear OSC 7577 only on user-initiated exit, never on

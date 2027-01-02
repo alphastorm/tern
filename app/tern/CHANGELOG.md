@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### omp & agent chats
+
+- **Antigravity plans and reports**: read them in the chat, comment on or approve a plan, and find earlier documents with `/artifact`
+
 ### Fixed
 
 #### Windows

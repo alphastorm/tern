@@ -2186,6 +2186,17 @@
 			left: calc(var(--plan-measure) + 16px);
 		}
 	}
+	/* The program's page keys scroll a native node or one of its ancestors. */
+	.sf-overlay[data-role='omp.overlay.planReview']:not(.ph) .sf-ov-body
+		> .sf-col[data-role='agy.artifact.review']
+		> .sf-row
+		> .sf-col[data-role='omp.plan.body']:has(> .sf-doc) {
+		overflow-y: auto;
+		scrollbar-width: thin;
+		> .sf-doc {
+			flex: none;
+		}
+	}
 	/* Approve ▾: one solid fill, the action and its options (buttons.css), at the footer's 28px */
 	.sf-buttons[data-variant='split'][data-role='omp.plan.approve'] {
 		flex: none;

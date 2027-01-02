@@ -357,7 +357,11 @@ impl Overlay for Traffic {
 				},
 				_ => Step::Stay,
 			},
-			Action::Level(_) | Action::Edit(_) | Action::Undo | Action::Focus(_) => Step::Stay,
+			Action::Level(_)
+			| Action::Edit(_)
+			| Action::Undo
+			| Action::Focus(_)
+			| Action::Comment(_) => Step::Stay,
 		}
 	}
 

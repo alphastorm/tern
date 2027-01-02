@@ -31,6 +31,8 @@ use crate::{
 pub struct Queued {
 	/// What the user wrote.
 	pub text:        String,
+	/// Literal review text bound to the plan and chat it answers.
+	pub review:      Option<crate::agy::artifact::ReviewReply>,
 	/// The images it carries.
 	pub attachments: Vec<Attachment>,
 	/// When it reaches the agent.

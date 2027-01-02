@@ -62,6 +62,7 @@ mod prompts;
 mod quota;
 mod render;
 mod requests;
+mod reviews;
 mod rewind;
 mod session;
 mod sign_in;
@@ -69,7 +70,7 @@ mod sign_in;
 use agent::Installing;
 use news::News;
 use prompts::Steer;
-use requests::{Request, Requests};
+use requests::{Request, Requests, RetryPrompt};
 use session::Place;
 
 /// The composer's `editor` node id (dock → the composer's column → the
@@ -216,11 +217,13 @@ fn read(app: &mut App, ui: &mut Ui, timeout: Option<Duration>) -> bool {
 /// The TSP side: the session, the surface and the caret's field.
 struct Ui {
 	/// The TSP session.
-	tern:  Session<Msg>,
+	tern:      Session<Msg>,
 	/// The chat's surface.
-	sf:    Surface,
+	sf:        Surface,
 	/// The field holding Tern's caret, as last sent.
-	focus: Option<String>,
+	focus:     Option<String>,
+	/// A native document takes Page Up and Page Down from terminal scrollback.
+	reviewing: bool,
 }
 
 impl Ui {
@@ -232,7 +235,7 @@ impl Ui {
 		// Over the handlers tern-sdk's raw mode just installed.
 		hangup::arm(QUIT_WAIT);
 		let sf = tern.open(surface)?;
-		Ok(Some(Self { tern, sf, focus: None }))
+		Ok(Some(Self { tern, sf, focus: None, reviewing: false }))
 	}
 
 	/// Wakes the loop over TSP (nobody when the session has no waker).
@@ -250,6 +253,14 @@ impl Ui {
 			.blob(bytes, Some(mime))
 			.map_err(|err| tracing::warn!(%err, "an image didn't upload"))
 			.ok()
+	}
+
+	/// The grid's visible caret otherwise sends plain page keys to scrollback.
+	fn reviewing(&mut self, open: bool) {
+		if self.reviewing != open {
+			self.raw(if open { b"\x1b[?25l" } else { b"\x1b[?25h" });
+			self.reviewing = open;
+		}
 	}
 
 	/// Writes escape sequences outside TSP.
@@ -359,7 +370,7 @@ struct SignIn {
 	/// A request refused for want of a sign-in.
 	retry:      Option<Request>,
 	/// The turn's own prompt refused for want of a sign-in.
-	resend:     Option<String>,
+	resend:     Option<RetryPrompt>,
 	/// A steer was refused for want of a sign-in: queued prompts wait until
 	/// signed in, or until a prompt sent later goes through.
 	owed:       bool,
@@ -381,9 +392,8 @@ struct SessionState {
 	id:       Option<acp::SessionId>,
 	/// Local Antigravity work belongs to one parent, even during session/load.
 	observer: Option<(acp::SessionId, crate::agy::Observer)>,
-	/// The times and tokens of the Antigravity session a load replayed, on
-	/// their way from agy's own store.
-	past:     Option<(acp::SessionId, flume::Receiver<Vec<crate::agy::history::Record>>)>,
+	/// Dates, token counts and documents of a replay, on their way from agy.
+	past:     Option<(acp::SessionId, flume::Receiver<crate::agy::history::Replay>)>,
 	/// The session a load or resume is opening.
 	opening:  Option<acp::SessionId>,
 	/// The folder and directories the chat moves to once the session being
@@ -405,6 +415,15 @@ struct SessionState {
 	noticed:  Noticed,
 	/// The first session's `--model`/`--mode`/`--prompt` are applied.
 	started:  bool,
+
+	/// Background reads of this conversation's own artifact files.
+	artifacts: Option<crate::agy::artifact::Reader>,
+	/// Which opening of an artifact is waiting for its text.
+	doc_read:  u64,
+	/// Revisions are stamped on updates; only those since adoption can take
+	/// feedback.
+	doc_rev:   u64,
+	review_at: u64,
 }
 
 /// The user's turns: the running one, the prompts waiting for it and the
@@ -562,18 +581,22 @@ impl App {
 			agent: Agent::default(),
 			sign_in: SignIn::default(),
 			session: SessionState {
-				id:       None,
-				observer: None,
-				past:     None,
-				opening:  None,
-				moving:   None,
-				kept:     None,
-				scope:    overlay::Scope::Here,
-				index:    None,
-				modes:    None,
-				legacy:   None,
-				noticed:  Noticed::default(),
-				started:  false,
+				id:        None,
+				observer:  None,
+				past:      None,
+				opening:   None,
+				moving:    None,
+				kept:      None,
+				scope:     overlay::Scope::Here,
+				index:     None,
+				modes:     None,
+				legacy:    None,
+				noticed:   Noticed::default(),
+				started:   false,
+				artifacts: None,
+				doc_read:  0,
+				doc_rev:   0,
+				review_at: 0,
 			},
 			requests: Requests::default(),
 			prompts: Prompts::default(),

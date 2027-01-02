@@ -559,6 +559,9 @@ pub struct Transcript {
 	/// The pictures this Antigravity subagent's calls looked at, by call, until
 	/// its transcript opens ([`Transcript::show_pictures`]).
 	pub pictures:  Vec<(String, PathBuf)>,
+
+	/// Documents from turns ACP did not replay, only offered by `/artifact`.
+	unplaced_artifacts: Vec<Tool>,
 }
 
 impl Transcript {
@@ -570,6 +573,61 @@ impl Transcript {
 	/// The entries with their ids and revisions.
 	pub fn items(&self) -> &[Item] {
 		&self.items
+	}
+
+	/// The main chat's documents, newest turn first. `live` limits this to
+	/// the current submission, including any steered segments.
+	pub(crate) fn artifacts(&self, live: bool) -> impl Iterator<Item = &Tool> {
+		let start = if live {
+			self.submission.unwrap_or(self.items.len())
+		} else {
+			self.session_start
+		};
+		self.items[start..]
+			.iter()
+			.rev()
+			.filter_map(|item| match &item.entry {
+				Entry::Turn(turn) => Some(turn.blocks.iter().rev()),
+				_ => None,
+			})
+			.flatten()
+			.filter_map(|block| match block {
+				Block::Tool(tool) if tool.artifact.is_some() => Some(tool.as_ref()),
+				_ => None,
+			})
+			.chain(self.unplaced_artifacts.iter().filter(move |_| !live))
+	}
+
+	pub(crate) fn artifact_tool(&self, id: &str) -> Option<&Tool> {
+		self
+			.tool(id)
+			.filter(|tool| tool.artifact.is_some())
+			.or_else(|| self.unplaced_artifacts.iter().find(|tool| tool.id == id))
+	}
+
+	pub(crate) fn update_artifact(
+		&mut self,
+		id: &str,
+		update: impl FnOnce(&mut crate::agy::artifact::Artifact),
+	) {
+		if self.tools.contains_key(id) {
+			self.with_tool(id, |tool| {
+				if let Some(artifact) = &mut tool.artifact {
+					update(artifact);
+				}
+			});
+		} else if let Some(artifact) = self
+			.unplaced_artifacts
+			.iter_mut()
+			.find(|tool| tool.id == id)
+			.and_then(|tool| tool.artifact.as_mut())
+		{
+			update(artifact);
+		}
+	}
+
+	pub(crate) fn forget_artifacts(&mut self) {
+		self.unplaced_artifacts.clear();
 	}
 
 	/// Entry `index`.
@@ -704,6 +762,7 @@ impl Transcript {
 			self.prior.clear();
 		}
 		self.items.truncate(keep);
+		self.forget_artifacts();
 		self.rewind_prefix = self.items.len();
 		self.session_start = self.items.len();
 		self.live = None;

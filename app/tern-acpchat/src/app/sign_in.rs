@@ -83,6 +83,14 @@ impl App {
 		self.sign_in.offer = Some(err);
 	}
 
+	pub(super) fn retain_refused_prompt(&mut self, prompt: super::requests::RetryPrompt) {
+		if let Some(previous) = self.sign_in.resend.replace(prompt)
+			&& previous.review.is_some_and(|review| !review.approve)
+		{
+			self.keep_review_comments(previous.text);
+		}
+	}
+
 	/// Signed in: the refused request or prompt goes again, then the queue.
 	/// The limits so far may be another account's, so they are asked again.
 	pub(super) fn signed_in(&mut self, ui: &mut Ui) {
@@ -96,8 +104,12 @@ impl App {
 		if self.session.id.is_some() {
 			self.ask_quota();
 		}
-		if let Some(text) = self.sign_in.resend.take() {
-			self.submit(ui, &text, Delivery::Interrupt);
+		if let Some(prompt) = self.sign_in.resend.take() {
+			if let Some(review) = prompt.review {
+				self.send_review(ui, prompt.text, review);
+			} else {
+				self.submit(ui, &prompt.text, Delivery::Interrupt);
+			}
 		}
 		self.drain_queue(ui);
 	}
@@ -109,6 +121,7 @@ impl App {
 		let Method::Terminal { program, args, env } = method else {
 			return Some(ui);
 		};
+		ui.reviewing(false);
 		let off = self.draft.paste.stop();
 		ui.raw(&off);
 		if let Err(err) = ui.tern.close() {

@@ -65,6 +65,7 @@ pub(super) fn turn_is_ours(params: &Value, open: Option<&acp::SessionId>) -> boo
 impl App {
 	/// Takes the agent's events.
 	pub(super) fn poll(&mut self, ui: &mut Ui) {
+		self.take_artifacts();
 		let Some(client) = &mut self.agent.client else {
 			self.date_replay();
 			return;
@@ -103,16 +104,21 @@ impl App {
 		let Some((session, records)) = &self.session.past else {
 			return;
 		};
-		let records = match records.try_recv() {
-			Ok(records) => records,
+		let replay = match records.try_recv() {
+			Ok(replay) => Some(replay),
 			Err(flume::TryRecvError::Empty) => return,
-			Err(flume::TryRecvError::Disconnected) => Vec::new(),
+			Err(flume::TryRecvError::Disconnected) => None,
 		};
 		if self.session.id.as_ref() == Some(session) {
-			// Another load may have set the chat aside meanwhile.
-			let transcript = self.session.kept.as_mut().unwrap_or(&mut self.transcript);
-			transcript.date_replay(&records);
-			self.screen.dirty = true;
+			if let Some(replay) = replay {
+				// Another load may have set the chat aside meanwhile.
+				let transcript = self.session.kept.as_mut().unwrap_or(&mut self.transcript);
+				transcript.date_replay(&replay.records, replay.artifacts);
+				self.screen.dirty = true;
+			}
+			if self.session.kept.is_none() {
+				self.preview_artifacts();
+			}
 		}
 		self.session.past = None;
 	}
@@ -163,10 +169,11 @@ impl App {
 				if effect == transcript::Effect::Config {
 					self.refresh_config_overlay();
 				}
-				if let Some(id) = agy_call
-					&& let Some(call) = self.transcript.agy_launch(&id.0)
-				{
-					self.observe_launch(&note.session_id, call, now);
+				if let Some(id) = agy_call {
+					self.artifact_call(&id.0);
+					if let Some(call) = self.transcript.agy_launch(&id.0) {
+						self.observe_launch(&note.session_id, call, now);
+					}
 				}
 				if effect == transcript::Effect::Config {
 					self.save_told_selection(&note.session_id);

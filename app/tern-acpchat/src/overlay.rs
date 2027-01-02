@@ -30,6 +30,8 @@ pub enum Action {
 	Level(String),
 	/// Native editing in the overlay's field.
 	Edit(Edit),
+	/// A note on a document selection; an empty note removes an existing one.
+	Comment(ui::DocComment),
 	/// Undo in the overlay's field.
 	Undo,
 	/// A click asked for the keys in field `id`.
@@ -117,6 +119,12 @@ pub enum Effect {
 	Draft(String),
 	/// Reopen the session just before this prompt.
 	Rewind(usize),
+	/// Open the document from this tool call.
+	Artifact(String),
+	/// Approve this plan, or send the composed margin notes.
+	Review(crate::agy::artifact::ReviewTarget, Option<String>),
+	/// Scroll a document in a native overlay.
+	Scroll(String, tern_sdk::wire::ScrollBy),
 }
 
 /// A model the model switcher picked.
@@ -177,6 +185,8 @@ pub enum Feed {
 	Agents(Vec<crate::transcript::SubagentRow>),
 	/// ACP traffic recorded since the last feed, oldest first.
 	TrafficAppend(Vec<traffic::Message>),
+	/// The current text of an Antigravity document.
+	Artifact(crate::agy::artifact::Reading),
 	/// The session's config options changed.
 	Config {
 		/// The current config options.
@@ -257,6 +267,11 @@ pub struct Stack {
 }
 
 impl Stack {
+	/// Whether a new overlay would leave every open sheet undisturbed.
+	pub fn is_empty(&self) -> bool {
+		self.list.is_empty()
+	}
+
 	/// Pushes `overlay` on top, replacing an open one with the same key; it
 	/// takes the keys.
 	pub fn open(&mut self, overlay: impl Into<Box<dyn Overlay>>) {

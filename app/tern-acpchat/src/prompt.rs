@@ -39,6 +39,16 @@ pub struct Prompt {
 }
 
 impl Prompt {
+	/// Feedback quotes agent output without interpreting paths as attachments.
+	pub fn text(text: &str) -> Self {
+		Self {
+			blocks:  vec![ContentBlock::Text(TextContent::new(text))],
+			images:  Vec::new(),
+			dropped: 0,
+			media:   Vec::new(),
+		}
+	}
+
 	/// The bytes of text in its blocks, embedded files included.
 	pub fn text_len(&self) -> usize {
 		let text = |block: &ContentBlock| match block {

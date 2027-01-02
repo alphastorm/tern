@@ -43,6 +43,55 @@ impl Chat {
 	}
 }
 
+fn log_artifact(home: &Path, feedback: bool) {
+	store(home);
+	let logs = home
+		.join(".gemini/antigravity-cli/brain")
+		.join(SESSION)
+		.join(".system_generated/logs");
+	std::fs::create_dir_all(&logs).expect("log directory");
+	let response = json!({
+		"type":"PLANNER_RESPONSE", "step_index":3, "created_at":"2026-12-31T12:00:00Z",
+		"status":"DONE", "tool_calls":[{"name":"write_file","args":{
+			"Path":"\"/chat/plan.md\"", "Content":"\"# Replay `plan`\\n\\nRead it.\"",
+			"ArtifactMetadata":format!("{{\"UserFacing\":true,\"RequestFeedback\":{feedback}}}")
+		}}]
+	});
+	let result = json!({"type":"GENERIC", "step_index":4, "status":"DONE"});
+	std::fs::write(logs.join("transcript_full.jsonl"), format!("{response}\n{result}\n"))
+		.expect("log");
+}
+
+#[test]
+fn artifact_missing_from_acp_replay_is_readable_in_its_own_turn() {
+	let home = tempfile::tempdir().expect("home");
+	log_artifact(home.path(), true);
+	let mut chat = reopened(home.path());
+	chat.read_past();
+	assert!(chat.app.overlays.nodes().is_empty(), "a replay does not ask for approval");
+	chat.act("main.tool:c71809f1-ae58-4aa7-826b-b88f827ffe80", "click", Value::Null);
+	assert_eq!(chat.app.overlays.nodes()[0].props()["head"], "Replay plan");
+}
+
+#[test]
+fn artifact_picker_finds_a_report_even_when_acp_omits_its_entire_turn() {
+	let home = tempfile::tempdir().expect("home");
+	log_artifact(home.path(), false);
+	let mut chat =
+		Chat::with(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+	chat.app.home = Some(home.path().to_owned());
+	chat.app.reopen(acp::SessionId::new(SESSION));
+	chat.update_in(
+		SESSION,
+		json!({"sessionUpdate": "user_message_chunk",
+		"content": {"type": "text", "text": "look"}}),
+	);
+	chat.reply(|p| matches!(p, Pending::Load(_)), Ok(json!({})));
+	chat.read_past();
+	chat.submit("/artifact", Delivery::Interrupt);
+	assert_eq!(chat.app.overlays.nodes()[0].props()["head"], "Replay plan");
+}
+
 #[test]
 fn a_reopened_antigravity_chat_keeps_its_times_and_tokens() {
 	let home = tempfile::tempdir().expect("home");

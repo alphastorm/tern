@@ -196,6 +196,7 @@ impl App {
 			tracing::warn!(%err, "rendering the chat failed");
 			return;
 		}
+		ui.reviewing(self.review_open());
 		let focus = self
 			.overlays
 			.focus(INPUT_ID, DIALOG_ID)

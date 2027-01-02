@@ -11,7 +11,10 @@ use prost::Message;
 use rusqlite::{Connection, OpenFlags};
 use stencil_thread::{Builder, Qos, Wake};
 
-use super::{directory, uuid};
+use super::{
+	artifact::{self, Logged},
+	directory, uuid,
+};
 use crate::model::Tokens;
 
 /// `steps.step_type` of a prompt the user sent.
@@ -99,10 +102,14 @@ struct Usage {
 	cache_read:  u64,
 }
 
-/// Reads the steps of conversation `session` on a thread of its own, then
-/// wakes the chat. Nothing arrives when agy's store can't be read: the chat
-/// stays without times.
-pub fn read(home: &Path, session: &str, wake: Wake) -> Option<Receiver<Vec<Record>>> {
+pub struct Replay {
+	pub records:   Vec<Record>,
+	pub artifacts: Vec<Logged>,
+}
+
+/// Reads the dates and user-facing documents of a reopened conversation
+/// off the UI thread, then wakes the chat.
+pub fn read(home: &Path, session: &str, wake: Wake) -> Option<Receiver<Replay>> {
 	if !uuid(session) {
 		return None;
 	}
@@ -110,8 +117,9 @@ pub fn read(home: &Path, session: &str, wake: Wake) -> Option<Receiver<Vec<Recor
 	let (tx, records) = flume::bounded(1);
 	Builder::new("acp-agy-past", Qos::User)
 		.spawn(move || match steps(&home, &session) {
-			Ok(steps) => {
-				let _ = tx.send(steps);
+			Ok(records) => {
+				let artifacts = artifact::logged(&home, &session, &records).unwrap_or_default();
+				let _ = tx.send(Replay { records, artifacts });
 				wake.wake();
 			},
 			Err(error) => tracing::debug!(%error, "no times for the Antigravity chat"),

@@ -26,6 +26,7 @@ mod overlays {
 	pub mod permission;
 	pub mod picker;
 	pub mod plan;
+	pub mod review;
 	pub mod roster;
 	pub mod traffic;
 }

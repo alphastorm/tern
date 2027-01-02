@@ -10037,6 +10037,7 @@ dependencies = [
  "stencil-hash",
  "stencil-i18n",
  "stencil-image",
+ "stencil-markdown",
  "stencil-os",
  "stencil-textbuf",
  "stencil-thread",

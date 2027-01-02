@@ -249,6 +249,10 @@
 
 	/* ---------- plan review: one reading column under section chips */
 	html.tn-phone .sf-overlay.ph[data-role='omp.overlay.planReview'] {
+		/* Read-only reports have their own document title and Close. */
+		&[data-id='layer.report'] .sf-ov-head {
+			display: none;
+		}
 		/* the dock's second line: the model and Save */
 		--pp-minor: 40px;
 		/* the sections: one joined track; the current one a flat plate */

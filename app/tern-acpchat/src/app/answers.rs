@@ -421,27 +421,33 @@ impl App {
 			// Another prompt carries the turn on: a steer that failed (or the
 			// prompt it was steered into) leaves it running. Refused for want
 			// of a sign-in, it asks for one once the turn settles.
-			Pending::Prompt(_) if self.prompting() => {
+			Pending::Prompt(prompt) if self.prompting() => {
 				if auth {
+					if let Some(prompt) = prompt.filter(|prompt| prompt.review.is_some()) {
+						self.retain_refused_prompt(prompt);
+					}
 					self.owe_sign_in(err.clone());
 				}
 				self.transcript.notice(Tone::Error, err.message);
 			},
 			// The turn's own prompt, refused before the agent answered: taken
 			// back, to go again once signed in.
-			Pending::Prompt(Some(text)) if auth => {
+			Pending::Prompt(Some(prompt)) if auth && !prompt.steered => {
 				self.transcript.retract();
 				self.prompts.turn = None;
 				self.status.settled = Some((osc::State::Idle, None));
 				ui.raw(osc::IDLE);
-				self.sign_in.resend = Some(text);
+				self.retain_refused_prompt(prompt);
 				self.open_auth_for(&err, need);
 			},
 			// The last prompt out failed: the turn ends. A steer refused for
 			// want of a sign-in keeps what the turn's own prompt did, and asks
 			// for one.
-			Pending::Prompt(_) => {
+			Pending::Prompt(prompt) => {
 				if auth {
+					if let Some(prompt) = prompt {
+						self.retain_refused_prompt(prompt);
+					}
 					self.owe_sign_in(err.clone());
 				}
 				self.end_turn(ui, End::Failed { code: err.code, message: err.message });

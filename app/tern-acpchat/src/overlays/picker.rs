@@ -37,6 +37,7 @@ pub use level::Level;
 pub const SESSIONS: &str = "sessions";
 /// The key of the settings picker (fed updated config options).
 pub const CONFIG: &str = "config";
+pub const ARTIFACTS: &str = "artifacts";
 
 /// What picking a row does.
 #[derive(Clone, Debug)]
@@ -69,6 +70,8 @@ enum Pick {
 	Prompt(String),
 	/// Rewinds to just before a transcript entry.
 	Rewind(usize),
+	/// Opens this tool call's document.
+	Artifact(String),
 	/// The row that's already current: closes (the model switcher sets a
 	/// level its slider moved to).
 	Nothing,
@@ -489,6 +492,28 @@ impl Picker {
 		picker
 	}
 
+	pub(crate) fn artifacts<'a>(
+		documents: impl Iterator<Item = (&'a str, &'a crate::agy::artifact::Artifact)>,
+	) -> Self {
+		let mut picker =
+			Self::new(ARTIFACTS, stencil_i18n::tr!("artifact.title"), "file", "artifact.noun");
+		picker.verb = "artifact.open";
+		picker.rows = documents
+			.enumerate()
+			.map(|(i, (call, doc))| Row {
+				id:     i.to_string(),
+				label:  doc.title().to_owned(),
+				detail: Some(doc.label().into_owned()),
+				group:  None,
+				facts:  Map::new(),
+				title:  None,
+				pick:   Pick::Artifact(call.to_owned()),
+			})
+			.collect();
+		picker.selected = picker.rows.first().map(|row| row.id.clone());
+		picker
+	}
+
 	/// The prompts sent before (`history`, oldest first), newest first and
 	/// each once; picking one puts it in the composer.
 	pub fn prompts(history: &[String]) -> Self {
@@ -662,6 +687,7 @@ impl Picker {
 			Pick::Agent(target) => Step::Finish(Effect::Switch(target)),
 			Pick::Prompt(text) => Step::Finish(Effect::Draft(text)),
 			Pick::Rewind(entry) => Step::Finish(Effect::Rewind(entry)),
+			Pick::Artifact(call) => Step::Finish(Effect::Artifact(call)),
 			Pick::Nothing => self.keep_level(),
 		}
 	}
@@ -913,7 +939,8 @@ impl Overlay for Picker {
 				.prop("search", "list")
 				.prop("density", "snug")
 		} else {
-			picker.prop("title", &self.title).prop("size", "lg")
+			let size = if self.key == ARTIFACTS { "md" } else { "lg" };
+			picker.prop("title", &self.title).prop("size", size)
 		};
 		if let Some(level) = &self.level {
 			let shown = self
@@ -1048,7 +1075,7 @@ impl Overlay for Picker {
 				self.move_level(|level, model| level.set(model, &step));
 				Step::Stay
 			},
-			Action::Edit(_) | Action::Undo | Action::Focus(_) => Step::Stay,
+			Action::Edit(_) | Action::Undo | Action::Focus(_) | Action::Comment(_) => Step::Stay,
 		}
 	}
 
@@ -1123,7 +1150,7 @@ impl Overlay for Picker {
 					self.selected = self.rows.first().map(|r| r.id.clone());
 				}
 			},
-			Feed::Config { .. } | Feed::Agents(_) | Feed::TrafficAppend(_) => {},
+			Feed::Config { .. } | Feed::Agents(_) | Feed::TrafficAppend(_) | Feed::Artifact(_) => {},
 		}
 	}
 }

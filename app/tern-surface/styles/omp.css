@@ -11,6 +11,15 @@
 
 /* tool cards: the role icon carries the tool; outputs sit on a faint well */
 @scope (.sf-region) {
+	.sf-col[data-role='agy.artifact'] {
+		min-width: 0;
+		padding: 8px 10px;
+		border-radius: var(--ctl-r);
+		background: var(--fill-1);
+		&:hover {
+			background: var(--fill-2);
+		}
+	}
 	.sf-card[data-role^='omp.tool'] > .sf-card-head .sf-head {
 		color: var(--t1);
 	}

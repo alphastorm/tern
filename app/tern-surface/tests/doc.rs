@@ -350,6 +350,52 @@ fn a_picture_opens_on_a_click_once_the_host_has_pixels_for_it() {
 }
 
 #[test]
+fn artifact_doc_does_not_resolve_its_inline_images() {
+	let mut pane = Pane::new();
+	let resolutions = Rc::new(Cell::new(0));
+	let count = Rc::clone(&resolutions);
+	let resolve = host_pictures(&Rc::new(Cell::new(Some((64.0, 48.0)))));
+	pane.images = Some(Rc::new(move |ui, src| {
+		count.set(count.get() + 1);
+		resolve(ui, src)
+	}));
+	show(
+		&mut pane,
+		json!({"text": "![Local](file:///image.png)\n\n![Remote](https://example.invalid/one.png)", "noImages": true}),
+	);
+	assert_eq!(resolutions.get(), 0, "a plan does not load paths or network URLs when opened");
+	assert!(frames(&pane).is_empty());
+}
+
+#[test]
+fn artifact_page_keys_scroll_the_review_document() {
+	let mut pane = Pane::new();
+	let text = "A paragraph in the plan.\n\n".repeat(90);
+	pane.frame(json!([
+		["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+		["add", "plan", "layer", null, {"id": "plan", "k": "overlay",
+			"p": {"role": "omp.overlay.planReview", "head": "Review", "size": "lg", "modal": true},
+			"c": [{"id": "review", "k": "col", "p": {"role": "agy.artifact.review"}, "c": [
+				{"id": "split", "k": "row", "c": [
+					{"id": "body", "k": "col", "p": {"role": "omp.plan.body"}, "c": [
+						{"id": "d", "k": "doc", "p": {"role": "omp.plan.doc", "text": text}}
+					]}
+				]},
+				{"id": "dock", "k": "row", "p": {"role": "omp.plan.dock"}, "c": [
+					{"id": "close", "k": "button", "p": {"text": "Close"}}
+				]}
+			]}]}]
+	]));
+	pane.sync();
+	let body = pane.el("body").expect("reading column");
+	for (by, down) in [("page-down", true), ("page-up", false)] {
+		pane.frame(json!([["scroll", "d", by]]));
+		pane.sync();
+		assert_eq!(pane.app.ui.node(body).scroll[1] > 0.5, down, "{by}");
+	}
+}
+
+#[test]
 fn a_picture_opens_on_a_click_in_a_doc_nobody_edits() {
 	let mut pane = Pane::new();
 	let size = Rc::new(Cell::new(Some((64.0, 48.0))));

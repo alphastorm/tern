@@ -124,6 +124,13 @@ Each question starts from the chat as it is, not from earlier side questions.
 When Antigravity can't copy the session (an old version, or a chat that ran
 subagents), Tern says so and sends nothing to the chat.
 
+When **Antigravity** writes a plan that asks for feedback, Tern opens it
+after the turn if your draft is empty and no other sheet is open. Select a
+passage to leave a comment, then choose **Send comments** to ask for changes,
+or **Approve** to let the agent proceed. Esc sends nothing. Plan and report
+rows stay in the chat; select one to read it again, or type `/artifact` to
+find a document from this conversation.
+
 ### Usage widgets
 
 Open a chat, then choose **Edit widgets…** in the palette and add its

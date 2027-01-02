@@ -554,7 +554,12 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	};
 	let ui = &mut *cx.ui;
 	let mut out = Vec::new();
-	live.images = cx.env.images.clone();
+	live.images = cx
+		.env
+		.images
+		.as_ref()
+		.filter(|_| !p.flag("noImages"))
+		.cloned();
 	live.edit = p.flag("edit");
 	live.comment = p.flag("comment");
 	if !live.edit {
@@ -714,7 +719,12 @@ fn build(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	ui.set_text(copy, &tr!("doc.copy"));
 	ui.append(bubble, copy);
 	let src = node.text();
-	let images = cx.env.images.clone();
+	let images = cx
+		.env
+		.images
+		.as_ref()
+		.filter(|_| !Props(node.props()).flag("noImages"))
+		.cloned();
 	let drawn = Rc::default();
 	let mut views = Views {
 		reading: true,

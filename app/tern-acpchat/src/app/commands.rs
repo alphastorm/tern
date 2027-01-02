@@ -38,6 +38,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
 	("clear", "commands.new", "plus"),
 	("fork", "commands.fork", "branch"),
 	("btw", "commands.btw", "message"),
+	("artifact", "commands.artifact", "file"),
 	("rewind", "commands.rewind", "revert"),
 	("agents", "commands.agents", "users"),
 	("copy", "commands.copy", "copy"),
@@ -112,6 +113,7 @@ impl App {
 	/// agent as prompt text).
 	pub(super) fn local(&mut self, ui: &mut Ui, name: &str, arg: &str) -> bool {
 		match name {
+			"artifact" if arg.is_empty() && self.agy() && !self.advertises(name) => self.artifacts(),
 			"agent" => self.overlays.open(Picker::agents(&self.launch)),
 			"model" if arg.is_empty() => self.open_model(),
 			"model" => {
@@ -229,6 +231,7 @@ impl App {
 				"resume" => list && self.resume_alias(),
 				"fork" => fork,
 				"btw" => btw,
+				"artifact" => self.agy() && !self.advertises(name),
 				"logout" => logout,
 				"changelog" => news,
 				"clear" => !self.advertises("clear"),
@@ -266,8 +269,8 @@ impl App {
 
 	/// The agent's commands a typed `/name` reaches: those named like one of
 	/// the chat's own run the chat's, except `/changelog`, an agent's own
-	/// `/clear` or `/resume` ([`App::has_news`], [`App::advertises`]) and, but
-	/// for Antigravity, `/btw`.
+	/// `/clear`, `/resume` or `/artifact` ([`App::has_news`],
+	/// [`App::advertises`]) and, but for Antigravity, `/btw`.
 	fn agent_commands(&self) -> Vec<Command> {
 		self
 			.transcript
@@ -275,7 +278,7 @@ impl App {
 			.commands
 			.iter()
 			.filter(|c| match c.name.as_str() {
-				"changelog" | "clear" | "resume" => true,
+				"changelog" | "clear" | "resume" | "artifact" => true,
 				"btw" => !self.antigravity(),
 				theirs => !COMMANDS.iter().any(|(name, ..)| *name == theirs),
 			})

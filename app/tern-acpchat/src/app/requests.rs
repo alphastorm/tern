@@ -37,6 +37,14 @@ pub(super) struct Copied {
 	pub(super) keep:      Option<usize>,
 }
 
+/// The turn's original prompt, in case sign-in needs to send it again.
+#[derive(Clone, Debug)]
+pub(super) struct RetryPrompt {
+	pub(super) text:    String,
+	pub(super) review:  Option<crate::agy::artifact::ReviewReply>,
+	pub(super) steered: bool,
+}
+
 /// What an outstanding request was for.
 #[derive(Clone, Debug)]
 pub(super) enum Pending {
@@ -60,7 +68,7 @@ pub(super) enum Pending {
 	/// `session/prompt`: the turn's own with its text, which a sign-in sends
 	/// again when the agent refuses it, or one steered into the turn
 	/// (`None`).
-	Prompt(Option<String>),
+	Prompt(Option<RetryPrompt>),
 	/// `authenticate`.
 	Authenticate,
 	/// `session/set_mode` to this mode.
