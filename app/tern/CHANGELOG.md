@@ -167,6 +167,7 @@ versions (`src/changelog.rs`).
 - In Claude Code ACP chats, `/resume` opens the session list when the agent has no command of its own by that name
 - Streaming replies use less CPU in long chats: the code, table or list above the line being written is no longer drawn again with it
 - New Antigravity chats know that they run in Tern and that the `tern` command opens files, reviews and blocks beside them, as omp's do
+- New Antigravity chats know which blocks a chat draws and use them: diagrams, pictures, cards, figures, steps, tabs and callouts
 
 #### Tabs
 

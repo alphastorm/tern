@@ -394,12 +394,34 @@ fn run_chat(
 	})
 }
 
+/// What a chat draws beyond plain Markdown, for an agent that isn't told by its
+/// own program, as omp's are.
+const CHAT_NOTE: &str =
+	"Your replies show in Tern's chat, which draws more than plain Markdown. Use what shows a \
+	 point best, once each, and only where it helps the reader:
+- Numbers to compare: a table.
+- Flow, sequence, states, dependencies: a ```mermaid block.
+- A layout or geometry that mermaid can't draw: a ```svg block. Its viewBox is its size (1 unit is \
+	 about 1 px, at most 1000 wide). Its colors are only currentColor and var(--fg), var(--muted), \
+	 var(--border), var(--surface), var(--accent), var(--success), var(--warning), var(--error) \
+	 and var(--c1) to var(--c6). No background, scripts or foreignObject.
+- Blocks from `:::name Title` to `:::` with Markdown inside (an outer block takes more colons than \
+	 the ones in it): `note`, `tip`, `important`, `warning`, `caution` and `insight` for the few \
+	 things a reader must not miss; `details` folds long evidence; `tabs` holds `tab Label` \
+	 blocks, `columns` holds `column Title` blocks, `cards` holds `card Title` blocks; `steps` is \
+	 a list whose items start with ✓, ✗ or ○; `stats` is a list of `value · label` or `before → \
+	 after · label`; `tree` is a nested list of files.
+- Code as `path:line`, a change as a ```diff block with the path after the word diff, math as \
+	 LaTeX in $ or $$.
+Short answers stay plain prose.";
+
 /// `forward` with what omp hears of Tern ([`crate::omp::SYSTEM_NOTE`]), for an
 /// agent that takes additions to its system prompt. Claude Code has its own
 /// flag for them.
 fn told(mut forward: Forward, agent: &str) -> Forward {
 	if agent == "agy" {
-		let prompt = json!({"systemPrompt": {"append": crate::omp::SYSTEM_NOTE}});
+		let note = format!("{}\n\n{CHAT_NOTE}", crate::omp::SYSTEM_NOTE);
+		let prompt = json!({"systemPrompt": {"append": note}});
 		forward.first.insert("antigravity".to_owned(), prompt);
 	}
 	forward
@@ -467,7 +489,7 @@ mod tests {
 		let forward = told(typed(), "agy");
 		assert_eq!(forward.args, args);
 		let note = &forward.first["antigravity"]["systemPrompt"]["append"];
-		assert_eq!(note, crate::omp::SYSTEM_NOTE);
+		assert_eq!(*note, format!("{}\n\n{CHAT_NOTE}", crate::omp::SYSTEM_NOTE));
 		assert_eq!(told(typed(), "codex"), typed());
 	}
 
