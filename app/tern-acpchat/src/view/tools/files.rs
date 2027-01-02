@@ -1040,12 +1040,22 @@ fn file_names<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
 	names.join(", ")
 }
 
-/// Pushes the `+a −r` total of `changes` (a plain string: Clawdi reads it).
-fn push_stats(card: &mut Card, changes: &[Change]) {
-	let (added, removed) = changes
+/// How many lines `changes` add and remove.
+fn total(changes: &[Change]) -> (usize, usize) {
+	changes
 		.iter()
 		.map(|c| hunk_stats(&c.hunks))
-		.fold((0, 0), |(a, r), (x, y)| (a + x, r + y));
+		.fold((0, 0), |(a, r), (x, y)| (a + x, r + y))
+}
+
+/// How many lines an edit added and removed.
+pub(super) fn changed(tool: &Tool) -> (usize, usize) {
+	total(&changes(tool))
+}
+
+/// Pushes the `+a −r` total of `changes` (a plain string: Clawdi reads it).
+fn push_stats(card: &mut Card, changes: &[Change]) {
+	let (added, removed) = total(changes);
 	if added + removed > 0 {
 		card.meta.push(diff_meta(added, removed).into());
 	}

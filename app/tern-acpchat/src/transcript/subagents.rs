@@ -284,6 +284,38 @@ impl<'a> Observed<'a> {
 			})
 	}
 
+	/// Its `n` latest calls, oldest first.
+	pub(crate) fn latest_calls(self, n: usize) -> Vec<&'a Tool> {
+		let mut calls: Vec<&Tool> = match self.log {
+			Log::Native(_) => self
+				.parts()
+				.rev()
+				.filter_map(|part| match part {
+					ChildPart::Call(tool) => Some(tool),
+					_ => None,
+				})
+				.take(n)
+				.collect(),
+			Log::Local(log) => log
+				.items
+				.iter()
+				.rev()
+				.filter_map(|item| match &item.entry {
+					Entry::Turn(turn) => Some(turn),
+					_ => None,
+				})
+				.flat_map(|turn| turn.blocks.iter().rev())
+				.filter_map(|block| match block {
+					Block::Tool(tool) => Some(&**tool),
+					_ => None,
+				})
+				.take(n)
+				.collect(),
+		};
+		calls.reverse();
+		calls
+	}
+
 	/// Number of tools launched, including calls still running.
 	pub fn tools(&self) -> usize {
 		match self.log {

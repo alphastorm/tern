@@ -368,6 +368,7 @@ impl App {
 	pub(super) fn view_child(&mut self, id: &str) {
 		if let Some(child) = self.transcript.observed().find(|a| a.tool.id == id) {
 			self.screen.child = Some((id.to_owned(), view::Main::child(child)));
+			self.screen.look = None;
 			self.draft.escaped = None;
 		}
 	}

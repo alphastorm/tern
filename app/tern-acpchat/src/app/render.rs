@@ -186,6 +186,7 @@ impl App {
 				transcript: &self.transcript,
 				limits: self.limits(),
 				tray: ui.tern.caps().has_feature("tray"),
+				look: self.screen.look.as_deref(),
 				child,
 				now,
 				model,

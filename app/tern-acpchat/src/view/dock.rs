@@ -80,6 +80,8 @@ pub enum Action {
 	Detach(u64),
 	/// Open the subagent roster.
 	Agents,
+	/// Look closer at the tray's card of this name, or (empty) no more.
+	Look(String),
 	/// Show the next pair of running commands.
 	NextJobs,
 	/// Open the transcript of this launch call.
@@ -127,6 +129,8 @@ pub struct Dock<'a> {
 	pub limits:      &'a Limits,
 	/// The host can display a live tray above the composer.
 	pub tray:        bool,
+	/// The tray's card the user looks closer at.
+	pub look:        Option<&'a str>,
 	/// The read-only child being viewed, if any.
 	pub child:       Option<Observed<'a>>,
 	/// Wall-clock time for the tray's elapsed clocks.
@@ -227,6 +231,7 @@ pub fn nodes(cx: &Dock<'_>, dialog: Option<Node<Msg>>) -> Vec<Node<Msg>> {
 			models: cx.models,
 			model:  cx.model_id,
 			window: cx.context.map(|(_, size)| size),
+			look:   cx.look,
 		};
 		nodes.push(super::tray::node(cx.transcript, chat, cx.now));
 	}
@@ -866,6 +871,7 @@ mod tests {
 			transcript,
 			limits: &transcript.session.limits,
 			tray: false,
+			look: None,
 			child: None,
 			now: 10_000,
 			model: "Model",

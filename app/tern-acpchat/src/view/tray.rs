@@ -1,25 +1,32 @@
-//! Child transcripts on the host's agent tray. A card opens
-//! the full conversation directly; the ACP session stays on the parent.
+//! Child transcripts on the host's agent tray. A click on a card looks closer
+//! at it (omp's `omp.tray.peek`: what it runs on and its latest calls), from
+//! where its full conversation opens; the ACP session stays on the parent.
 
 use std::{borrow::Cow, cmp::Reverse, fmt::Write as _};
 
 use serde_json::Value;
 use stencil_acp::ext::legacy;
 use stencil_markdown::{self as markdown, Block};
-use tern_sdk::ui::{self, Actions, Node};
+use tern_sdk::ui::{self, Actions, ButtonSize, Node};
 
-use super::{compact, dock::Action};
+use super::{compact, dock::Action, duration, tools};
 use crate::{
 	agy,
-	model::ToolStatus,
+	model::{Tool, ToolStatus},
 	msg::Msg,
 	transcript::{Observed, Transcript},
 };
 
 /// Finished subagents have a card each up to this many, then one for all.
 const FINISHED_CARDS: usize = 3;
+/// The closer look's role.
+const PEEK: &str = "omp.tray.peek";
 /// What the host calls that one.
 const DONE: &str = "done";
+/// How many calls a closer look lists, and how many finished subagents.
+const LATEST: usize = 5;
+/// A running call's clock shows from this age on (ms), as omp's.
+const CLOCK_FROM: u64 = 5_000;
 
 /// What the chat itself runs on, for what to say of its subagents.
 #[derive(Clone, Copy)]
@@ -30,6 +37,8 @@ pub(super) struct Chat<'a> {
 	pub model:  &'a str,
 	/// The size of that one's context.
 	pub window: Option<u64>,
+	/// The card the user looks closer at.
+	pub look:   Option<&'a str>,
 }
 
 /// The host owns selection and folds the finished tray down to dots.
@@ -45,14 +54,22 @@ pub(super) fn node(transcript: &Transcript, chat: Chat<'_>, now: u64) -> Node<Ms
 	}
 	let quiet = agents.is_empty();
 	agents.sort_by_key(|a| a.tool.status != ToolStatus::Error);
-	let done = if finished.len() > FINISHED_CARDS {
-		Some(done_card(std::mem::take(&mut finished)))
-	} else {
+	if finished.len() <= FINISHED_CARDS {
 		agents.append(&mut finished);
-		None
-	};
+	}
+	finished.sort_by_key(|a| Reverse(a.tool.started + a.tool.took.unwrap_or(0)));
+	let done = (!finished.is_empty()).then(|| done_card(&finished));
+	// A card that is gone, or went into the one of all finished, takes its
+	// closer look along.
+	let look = chat.look.and_then(|name| {
+		if name == DONE && done.is_some() {
+			return Some((DONE, done_look(&finished, chat)));
+		}
+		let agent = agents.iter().chain(&stopped).find(|a| a.name == name)?;
+		Some((agent.name, look(*agent, chat, now)))
+	});
 	let card = |a| card(a, chat, now);
-	ui::col()
+	let mut tray = ui::col()
 		.key("tray")
 		.role("omp.tray")
 		.prop("quiet", quiet)
@@ -65,21 +82,279 @@ pub(super) fn node(transcript: &Transcript, chat: Chat<'_>, now: u64) -> Node<Ms
 				name => Action::Focus(name.to_owned()),
 			})
 		})
-		.on_action_with("tray.peek", |_| Msg::Dock(Action::Agents))
+		.on_action_with("tray.peek", |a| {
+			let name = a.value.as_ref().and_then(Value::as_str).unwrap_or_default();
+			Msg::Dock(Action::Look(name.to_owned()))
+		})
 		.children(
 			agents
 				.into_iter()
 				.map(card)
 				.chain(done)
 				.chain(stopped.into_iter().map(card)),
-		)
+		);
+	if let Some((name, look)) = look {
+		tray = tray.prop("peek", name).child(look);
+	}
+	tray.into()
+}
+
+/// A subagent's state as the tray calls it, its tone and its sign.
+const fn state(status: ToolStatus) -> (&'static str, &'static str, &'static str) {
+	match status {
+		ToolStatus::Running => ("running", "accent", "●"),
+		ToolStatus::Pending => ("queued", "muted", "○"),
+		ToolStatus::Done => ("done", "success", "✓"),
+		ToolStatus::Error => ("failed", "error", "▲"),
+		ToolStatus::Cancelled => ("stopped", "warning", "■"),
+	}
+}
+
+fn dot(status: ToolStatus) -> Node<Msg> {
+	let (_, tone, sign) = state(status);
+	ui::text(ui::span(sign).style(tone))
+		.key("dot")
+		.role("omp.tray.dot")
+		.wrap("none")
 		.into()
 }
 
-/// The one card of the `finished` subagents: how many, and who ended last. As
-/// omp's; a click on it lists them all.
-fn done_card(mut finished: Vec<Observed<'_>>) -> Node<Msg> {
-	finished.sort_by_key(|a| Reverse(a.tool.started + a.tool.took.unwrap_or(0)));
+/// How long it runs, or ran.
+fn clock(tool: &Tool, now: u64) -> Node<Msg> {
+	let age = tool
+		.took
+		.unwrap_or_else(|| now.saturating_sub(tool.started));
+	let mut time = ui::elapsed()
+		.key("time")
+		.role("omp.tray.time")
+		.format("short")
+		.age(i64::try_from(age).unwrap_or(i64::MAX));
+	if let Some(took) = tool.took {
+		time = time.stopped(took);
+	}
+	time.into()
+}
+
+fn name(agent: Observed<'_>) -> ui::TextNode<Msg> {
+	ui::text(agent.name)
+		.key("name")
+		.role("omp.tray.name")
+		.wrap("none")
+		.truncate("end")
+}
+
+/// The panel over the cards for one of them: what it runs on, its assignment
+/// and its latest calls.
+fn look(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
+	let (model, context) = runs_on(agent, chat);
+	let kind = tools::input(agent.tool, "TypeName")
+		.or_else(|| tools::input(agent.tool, "subagent_type"))
+		.filter(|kind| *kind != agent.name)
+		.unwrap_or_default();
+	let count = match agent.tools() {
+		0 => String::new(),
+		count => stencil_i18n::tr!("counts.tools", count = count),
+	};
+	let meta = facts([kind, &model, &count, &context]);
+	let open = stencil_i18n::tr!("overlays_roster.open_transcript");
+	let close = stencil_i18n::tr!("overlays_roster.close");
+	let head = ui::row()
+		.key("head")
+		.role("omp.tray.peek.head")
+		.gap("xs")
+		.align("center")
+		.child(dot(agent.tool.status))
+		.child(name(agent).shrink(1.0))
+		.child(
+			ui::text(meta)
+				.key("meta")
+				.role("omp.tray.peek.meta")
+				.wrap("none")
+				.truncate("end")
+				.grow(1.0)
+				.shrink(1.0),
+		)
+		.child(clock(agent.tool, now))
+		.child(
+			ui::button(open)
+				.key("open")
+				.size(ButtonSize::Sm)
+				.keys(["enter"])
+				.on_click(Msg::Dock(Action::Focus(agent.name.to_owned()))),
+		)
+		.child(closer(close.as_ref()));
+	let mut panel = ui::col()
+		.key("peek")
+		.role(PEEK)
+		.prop("ref", agent.name)
+		.child(head);
+	let task = plain(agent.prompt.trim().lines().next().unwrap_or_default());
+	if !task.is_empty() {
+		panel = panel.child(
+			ui::text(short(task))
+				.key("task")
+				.role("omp.tray.peek.task")
+				.wrap("none")
+				.truncate("end"),
+		);
+	}
+	let latest = agent.latest_calls(LATEST);
+	if !latest.is_empty() {
+		let calls = latest.into_iter().map(|call| step(call, now));
+		panel = panel.child(ui::col().key("tail").role("omp.tray.tail").children(calls));
+	}
+	panel.into()
+}
+
+/// One call of a closer look.
+fn step(call: &Tool, now: u64) -> Node<Msg> {
+	let (state, started) = match call.status {
+		ToolStatus::Done => ("ok", None),
+		ToolStatus::Error | ToolStatus::Cancelled => ("err", None),
+		ToolStatus::Running | ToolStatus::Pending => ("run", Some(call.started)),
+	};
+	let mut row = ui::row()
+		.key(call.id.as_str())
+		.role("omp.tray.ev")
+		.prop("state", state)
+		.gap("xs")
+		.align("center")
+		.child(
+			ui::text(tools::plain_name(call))
+				.key("tool")
+				.role("omp.tray.ev.tool")
+				.wrap("none"),
+		)
+		.child(
+			ui::text(short(tools::summary(call)))
+				.key("text")
+				.role("omp.tray.ev.text")
+				.wrap("none")
+				.truncate("end")
+				.grow(1.0),
+		);
+	if started.is_some_and(|started| now.saturating_sub(started) > CLOCK_FROM) {
+		row = row.child(clock(call, now));
+	}
+	row.into()
+}
+
+/// The panel over the card of all `finished` subagents: the last that ended,
+/// each with what it said at the end. A click opens its conversation.
+fn done_look(finished: &[Observed<'_>], chat: Chat<'_>) -> Node<Msg> {
+	let shown = &finished[..finished.len().min(LATEST)];
+	let entry = |agent: &Observed<'_>| -> Node<Msg> {
+		let (model, _) = runs_on(*agent, chat);
+		let took = agent.tool.took.map(duration).unwrap_or_default();
+		let count = match agent.tools() {
+			0 => String::new(),
+			count => stencil_i18n::tr!("counts.tools", count = count),
+		};
+		let meta = facts([&model, &took, &count]);
+		let said = if agent.calling() {
+			String::new()
+		} else {
+			short(plain(agent.activity().trim().lines().next().unwrap_or_default()))
+		};
+		ui::row()
+			.key(agent.tool.id.as_str())
+			.role("omp.tray.done.item")
+			.prop("ref", agent.name)
+			.prop("status", "done")
+			.gap("xs")
+			.align("center")
+			.aria(facts([agent.name, &meta, &said]))
+			.on_click(Msg::Dock(Action::Focus(agent.name.to_owned())))
+			.child(dot(ToolStatus::Done))
+			.child(name(*agent).shrink(1.0))
+			.child(
+				ui::text(ui::span(meta).style("dim"))
+					.key("meta")
+					.role("omp.tray.meta")
+					.wrap("none"),
+			)
+			.child(
+				ui::text(said)
+					.key("line")
+					.role("omp.tray.line")
+					.wrap("none")
+					.truncate("end")
+					.grow(1.0)
+					.shrink(1.0),
+			)
+			.into()
+	};
+	let mut list = ui::col()
+		.key("done")
+		.role("omp.tray.done")
+		.children(shown.iter().map(entry));
+	if finished.len() > shown.len() {
+		let more = stencil_i18n::tr!("view_tray.earlier", count = finished.len() - shown.len());
+		list = list.child(
+			ui::row()
+				.key("more")
+				.role("omp.tray.done.more")
+				.on_click(Msg::Dock(Action::Agents))
+				.child(ui::text(more).key("text").wrap("none")),
+		);
+	}
+	let close = stencil_i18n::tr!("overlays_roster.close");
+	ui::col()
+		.key("peek")
+		.role(PEEK)
+		.prop("ref", DONE)
+		.child(
+			ui::row()
+				.key("head")
+				.role("omp.tray.peek.head")
+				.gap("xs")
+				.align("center")
+				.child(dot(ToolStatus::Done))
+				.child(
+					ui::text(stencil_i18n::tr!("view_tray.done", count = finished.len()))
+						.key("name")
+						.role("omp.tray.name")
+						.grow(1.0)
+						.wrap("none"),
+				)
+				.child(closer(close.as_ref())),
+		)
+		.child(list)
+		.into()
+}
+
+/// The button that closes a closer look.
+fn closer(label: &str) -> ui::Button<Msg> {
+	ui::button("")
+		.key("close")
+		.size(ButtonSize::Sm)
+		.icon("x")
+		.aria(label)
+		.title(label)
+		.on_click(Msg::Dock(Action::Look(String::new())))
+}
+
+/// The ones of `facts` that are known, as one line.
+fn facts<const N: usize>(facts: [&str; N]) -> String {
+	let mut line = String::new();
+	for fact in facts.iter().filter(|fact| !fact.is_empty()) {
+		if !line.is_empty() {
+			line.push_str(" · ");
+		}
+		line.push_str(fact);
+	}
+	line
+}
+
+/// As much of `line` as a card can show.
+fn short(mut line: String) -> String {
+	line.truncate(line.floor_char_boundary(240));
+	line
+}
+
+/// The one card of the `finished` subagents, the last that ended first: how
+/// many, and who ended last. As omp's.
+fn done_card(finished: &[Observed<'_>]) -> Node<Msg> {
 	let named = &finished[..finished.len().min(3)];
 	let mut names = named.iter().map(|a| a.name).collect::<Vec<_>>().join(", ");
 	if finished.len() > named.len() {
@@ -93,7 +368,6 @@ fn done_card(mut finished: Vec<Observed<'_>>) -> Node<Msg> {
 		.prop("ref", DONE)
 		.prop("status", "done")
 		.prop("count", finished.len())
-		.prop("look", false)
 		.tone("success")
 		.aria(format!("{count}: {names}"))
 		.child(
@@ -123,103 +397,41 @@ fn done_card(mut finished: Vec<Observed<'_>>) -> Node<Msg> {
 
 fn card(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
 	let tool = agent.tool;
-	let (status, tone) = match tool.status {
-		ToolStatus::Running => ("running", "accent"),
-		ToolStatus::Pending => ("queued", "muted"),
-		ToolStatus::Done => ("done", "success"),
-		ToolStatus::Error => ("failed", "error"),
-		ToolStatus::Cancelled => ("stopped", "warning"),
-	};
-	let age = tool
-		.took
-		.unwrap_or_else(|| now.saturating_sub(tool.started));
-	let mut time = ui::elapsed()
-		.key("time")
-		.role("omp.tray.time")
-		.format("short")
-		.age(i64::try_from(age).unwrap_or(i64::MAX));
-	if let Some(took) = tool.took {
-		time = time.stopped(took);
-	}
+	let (status, tone, _) = state(tool.status);
 	let mut head = ui::row()
 		.key("head")
 		.role("omp.tray.head")
 		.align("center")
 		.gap("xs")
-		.child(
-			ui::text(agent.name)
-				.key("name")
-				.role("omp.tray.name")
-				.grow(1.0)
-				.wrap("none")
-				.truncate("end"),
-		)
-		.child(time);
-	let tools = agent.tools();
-	if tools > 0 {
+		.child(name(agent).grow(1.0))
+		.child(clock(tool, now));
+	let count = agent.tools();
+	if count > 0 {
 		head = head.child(
 			ui::row()
 				.key("tools")
 				.role("omp.tray.tools")
 				.align("center")
-				.child(ui::text(format!("/{tools}")).key("n").wrap("none"))
+				.child(ui::text(format!("/{count}")).key("n").wrap("none"))
 				.child(ui::icon("gear").key("icon").tone("muted")),
 		);
 	}
-	let activity = agent.activity().trim().lines().next().unwrap_or_default();
-	let doing = match tool.note {
-		Some("disconnected") => stencil_i18n::tr!("transcript.disconnected"),
-		Some("needs input") => stencil_i18n::tr!("transcript.needs_input"),
-		_ => {
-			let activity = &activity[..activity.floor_char_boundary(1000)];
-			// What it calls is no Markdown.
-			let mut line = if agent.calling() {
-				activity.to_owned()
-			} else {
-				plain(activity)
-			};
-			line.truncate(line.floor_char_boundary(240));
-			line.into()
-		},
-	};
+	let (doing, line) = doing(agent);
 	let mut card = ui::col()
 		.key(tool.id.as_str())
 		.role("omp.tray.card")
 		.prop("item", "agent")
 		.prop("ref", agent.name)
 		.prop("status", status)
-		.prop("look", false)
 		.tone(tone)
-		.aria(format!("{}, {status}, {doing}", agent.name))
+		.aria(format!("{}, {status}, {line}", agent.name))
 		.child(head)
-		.child(
-			ui::text(doing.into_owned())
-				.key("doing")
-				.role("omp.tray.doing")
-				.wrap("none")
-				.truncate("end"),
-		);
-	// Its own log knows more than what it was launched with.
-	let request = agent.request();
-	let model = request.map_or_else(
-		|| {
-			let args = tool.raw_input.as_ref();
-			args
-				.and_then(|i| i.get("Model").or_else(|| i.get("model")))
-				.and_then(Value::as_str)
-				.filter(|model| *model != "inherit")
-				.unwrap_or_default()
-				.to_owned()
-		},
-		|request| agy::named(chat.models, &request.model),
-	);
+		.child(doing);
+	if count == 0 && agent.prompt.trim().is_empty() {
+		card = card.prop("look", false);
+	}
+	let (model, stats) = runs_on(agent, chat);
 	if !model.is_empty() {
-		let used = request.map_or(0, agy::Request::context);
-		// How much fits is only known of the chat's own model.
-		let own = agy::base(chat.models, chat.model);
-		let window = chat.window.filter(|size| {
-			*size > 0 && request.is_some_and(|request| agy::base(chat.models, &request.model) == own)
-		});
 		let mut meta = ui::row()
 			.key("meta")
 			.role("omp.tray.meta")
@@ -234,8 +446,7 @@ fn card(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
 					.grow(1.0)
 					.shrink(1.0),
 			);
-		if used > 0 {
-			let stats = window.map_or_else(|| compact(used), |size| format!("{}%", used * 100 / size));
+		if !stats.is_empty() {
 			meta = meta.child(
 				ui::text(stats)
 					.key("stats")
@@ -246,6 +457,100 @@ fn card(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
 		card = card.child(meta);
 	}
 	card.into()
+}
+
+/// The card's second line, and the same in words: its latest call (which Tern
+/// draws as the tool's icon before what it acts on) with the lines that
+/// changed, or what it said last.
+fn doing(agent: Observed<'_>) -> (Node<Msg>, String) {
+	let text = |line: String| {
+		let node = ui::text(line.as_str())
+			.key("doing")
+			.role("omp.tray.doing")
+			.wrap("none")
+			.truncate("end");
+		(node.into(), line)
+	};
+	match agent.tool.note {
+		Some("disconnected") => {
+			return text(stencil_i18n::tr!("transcript.disconnected").into_owned());
+		},
+		Some("needs input") => return text(stencil_i18n::tr!("transcript.needs_input").into_owned()),
+		_ => {},
+	}
+	let call = agent
+		.calling()
+		.then(|| agent.latest_calls(1).pop())
+		.flatten();
+	let Some(call) = call else {
+		let said = agent.activity().trim().lines().next().unwrap_or_default();
+		return text(short(plain(&said[..said.floor_char_boundary(1000)])));
+	};
+	let tools::Brief { verb, subject, changed: (added, removed) } = tools::brief(call);
+	let subject = short(subject);
+	let mut line = format!("{verb} {subject}");
+	let mut row = ui::row()
+		.key("doing")
+		.role("omp.tray.doing")
+		.gap("sm")
+		.align("center")
+		.child(
+			ui::text([ui::span(verb).style("strong"), ui::span(format!(" {subject}"))])
+				.key("call")
+				.role("omp.tray.call")
+				.wrap("none")
+				.truncate("end")
+				.grow(1.0)
+				.shrink(1.0),
+		);
+	let mut outcome = Vec::new();
+	if call.status == ToolStatus::Error {
+		outcome.push(ui::span(stencil_i18n::tr!("overlays_roster.failed")).style("error"));
+	} else if added + removed > 0 {
+		outcome.push(ui::span(format!("+{added}")).style("success mono"));
+		outcome.push(ui::span(" "));
+		outcome.push(ui::span(format!("−{removed}")).style("error mono"));
+		let _ = write!(line, " +{added} −{removed}");
+	}
+	if !outcome.is_empty() {
+		row = row.child(
+			ui::text(outcome)
+				.key("outcome")
+				.role("omp.tray.outcome")
+				.wrap("none")
+				.shrink(0.0),
+		);
+	}
+	(row.into(), line)
+}
+
+/// The model it runs on and how full its context is, as far as either is
+/// known.
+fn runs_on(agent: Observed<'_>, chat: Chat<'_>) -> (String, String) {
+	// Its own log knows more than what it was launched with.
+	let request = agent.request();
+	let model = request.map_or_else(
+		|| {
+			let model =
+				tools::input(agent.tool, "Model").or_else(|| tools::input(agent.tool, "model"));
+			model
+				.filter(|model| *model != "inherit")
+				.unwrap_or_default()
+				.to_owned()
+		},
+		|request| agy::named(chat.models, &request.model),
+	);
+	let used = request.map_or(0, agy::Request::context);
+	if used == 0 {
+		return (model, String::new());
+	}
+	// How much fits is only known of the chat's own model.
+	let own = agy::base(chat.models, chat.model);
+	let window = chat.window.filter(|size| {
+		*size > 0 && request.is_some_and(|request| agy::base(chat.models, &request.model) == own)
+	});
+	let context = window.map_or_else(|| compact(used), |size| format!("{}%", used * 100 / size));
+	(model, context)
 }
 
 /// The read-only caption replaces the draft and send controls. The tray's
@@ -319,9 +624,18 @@ mod tests {
 
 	use super::*;
 
-	/// The texts of the one subagent's card by key, its child having logged
-	/// `steps`.
-	fn card_of(launch: &Value, steps: &[Value]) -> Vec<(String, String)> {
+	/// What a text node says.
+	fn said(node: &Node<Msg>) -> Option<String> {
+		let props = node.props();
+		if let Some(text) = props.get("text").and_then(Value::as_str) {
+			return Some(text.to_owned());
+		}
+		let spans = props.get("spans")?.as_array()?;
+		Some(spans.iter().filter_map(|span| span["t"].as_str()).collect())
+	}
+
+	/// A chat with one running subagent, whose child logged `steps`.
+	fn with_child(launch: &Value, steps: &[Value]) -> Transcript {
 		let mut t = Transcript::new();
 		t.submit("go", 0, 1_000);
 		for status in ["in_progress", "completed"] {
@@ -340,7 +654,11 @@ mod tests {
 		};
 		assert!(t.agy_launch("one").is_some());
 		t.observe("parent", update, 1_500);
-		let models = [
+		t
+	}
+
+	fn models() -> [legacy::Model; 3] {
+		[
 			("gemini-4-neon-high", "Gemini Neon (High)"),
 			("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
 			("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
@@ -349,20 +667,28 @@ mod tests {
 			id:          id.to_owned(),
 			name:        name.to_owned(),
 			description: None,
-		});
+		})
+	}
+
+	/// The texts of the one subagent's card by key, its child having logged
+	/// `steps`.
+	fn card_of(launch: &Value, steps: &[Value]) -> Vec<(String, String)> {
+		let (t, models) = (with_child(launch, steps), models());
 		let texts = |model: &str| {
-			let chat = Chat { models: &models, model, window: Some(1_048_576) };
+			let chat = Chat { models: &models, model, window: Some(1_048_576), look: None };
 			let tray = node(&t, chat, 2_000);
 			let mut texts = Vec::new();
 			let mut rest = vec![&tray];
 			while let Some(node) = rest.pop() {
-				let prop = |name: &str| node.props().get(name).and_then(Value::as_str);
-				if let (Some(key), Some(text)) = (prop("key"), prop("text")) {
-					texts.push((key.to_owned(), text.to_owned()));
+				let key = node.props().get("key").and_then(Value::as_str);
+				if let (Some(key), Some(text)) = (key, said(node)) {
+					texts.push((key.to_owned(), text));
 				}
 				rest.extend(node.child_nodes());
 			}
-			texts.retain(|(key, _)| matches!(key.as_str(), "doing" | "model" | "stats"));
+			texts.retain(|(key, _)| {
+				matches!(key.as_str(), "doing" | "call" | "outcome" | "model" | "stats")
+			});
 			texts.sort();
 			texts
 		};
@@ -389,9 +715,9 @@ mod tests {
 		}
 	}
 
-	/// The cards of a chat whose subagents, named by their calls, got to this
-	/// state after so long.
-	fn cards(agents: &[(&str, ToolStatus, u64)]) -> Vec<(String, String)> {
+	/// A chat whose subagents, named by their calls, got to this state after so
+	/// long.
+	fn with_children(agents: &[(&str, ToolStatus, u64)]) -> Transcript {
 		let mut t = Transcript::new();
 		t.submit("go", 0, 1_000);
 		for (call, status, took) in agents {
@@ -410,7 +736,12 @@ mod tests {
 			};
 			t.observe("parent", update, 1_000 + took);
 		}
-		node(&t, Chat { models: &[], model: "", window: None }, 90_000)
+		t
+	}
+
+	fn cards(agents: &[(&str, ToolStatus, u64)]) -> Vec<(String, String)> {
+		let t = with_children(agents);
+		node(&t, Chat { models: &[], model: "", window: None, look: None }, 90_000)
 			.child_nodes()
 			.iter()
 			.map(|card| {
@@ -475,10 +806,98 @@ mod tests {
 		let reads = json!({"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": "2026-01-02T03:04:05Z",
 			"tool_calls": [{"name": "read_file", "args": {"Path": "pay/__init__.py"}}]});
 		let doing = card_of(&launch, &[replied("gemini-5", "**Reading.**"), reads]).remove(0);
-		assert_eq!(doing, text("doing", "pay/__init__.py"));
+		assert_eq!(doing, text("call", "Read __init__.py"));
 		// Until it replied, what it was launched with, when that says anything.
 		assert_eq!(card_of(&launch, &[]), [text("doing", "Check it")]);
 		let launch = json!({"Role": "Review", "Model": "flash", "Prompt": "Check it"});
 		assert_eq!(card_of(&launch, &[]), [text("doing", "Check it"), text("model", "flash")]);
+	}
+
+	/// The texts of the closer look at card `name` of `t`, a line for each row.
+	fn look_at(t: &Transcript, name: &str) -> Option<Vec<String>> {
+		fn line(node: &Node<Msg>) -> String {
+			let parts = said(node).into_iter();
+			let children = node.child_nodes().iter().map(line);
+			let parts: Vec<_> = parts
+				.chain(children)
+				.filter(|part| !part.is_empty())
+				.collect();
+			parts.join(" | ")
+		}
+		let models = models();
+		let chat = Chat {
+			models: &models,
+			model:  "gemini-4-neon-high",
+			window: Some(1_048_576),
+			look:   Some(name),
+		};
+		let tray = node(t, chat, 20_000);
+		assert_eq!(
+			tray.props().contains_key("peek"),
+			tray.child_nodes().last()?.props()["role"] == PEEK
+		);
+		let panel = tray
+			.child_nodes()
+			.iter()
+			.find(|child| child.props()["role"] == PEEK)?;
+		let rows = panel
+			.child_nodes()
+			.iter()
+			.flat_map(|part| match part.props()["role"].as_str() {
+				Some("omp.tray.tail" | "omp.tray.done") => {
+					part.child_nodes().iter().map(line).collect()
+				},
+				_ => vec![line(part)],
+			});
+		Some(rows.collect())
+	}
+
+	#[test]
+	fn a_closer_look_shows_what_a_subagent_runs_on_and_did_last() {
+		let launch =
+			json!({"Role": "Review", "TypeName": "critic", "Prompt": "Check `pay.py`\nand more"});
+		let calls = json!({"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": "1970-01-01T00:00:02Z",
+			"model": "gemini-4-neon-xhigh", "input_tokens": 4_088, "cache_read_tokens": 300_000,
+			"tool_calls": [
+				{"name": "read_file", "args": {"Path": "/work/pay.py"}},
+				{"name": "run_command", "args": {"CommandLine": "pytest -q", "toolSummary": "Run the tests"}},
+				{"name": "read_board", "args": {}}]});
+		let read = json!({"type": "GENERIC", "step_index": 2, "status": "DONE",
+			"created_at": "1970-01-01T00:00:03Z", "content": "1: import os"});
+		let t = with_child(&launch, &[calls, read]);
+		let look = look_at(&t, "Review").expect("a panel");
+		assert!(
+			look[0].starts_with("● | Review | critic · Gemini Neon · xhigh · 3 tools · 29%"),
+			"{look:?}"
+		);
+		assert_eq!(look[1..], [
+			"Check pay.py",
+			"read | pay.py",
+			"bash | Run the tests",
+			"read_board | read_board"
+		]);
+		assert_eq!(look_at(&t, "Gone"), None);
+		assert_eq!(look_at(&t, DONE), None);
+	}
+
+	#[test]
+	fn a_closer_look_at_the_finished_lists_the_last_ones() {
+		use ToolStatus::{Done, Running};
+		let mut agents = ["a", "b", "c", "d", "e", "f"].map(|name| (name, Done, 1_000));
+		for (i, agent) in agents.iter_mut().enumerate() {
+			agent.2 += 1_000 * i as u64;
+		}
+		let mut all = agents.to_vec();
+		all.push(("run", Running, 0));
+		let t = with_children(&all);
+		let look = look_at(&t, DONE).expect("a panel");
+		let names: Vec<_> = look
+			.iter()
+			.map(|row| row.split(" | ").nth(1).unwrap_or(row))
+			.collect();
+		assert_eq!(names, ["6 done", "f", "e", "d", "c", "b", "+1 earlier"]);
+		// It has a panel of its own only while it has a card of its own.
+		assert_eq!(look_at(&t, "a"), None);
+		assert!(look_at(&t, "run").is_some());
 	}
 }

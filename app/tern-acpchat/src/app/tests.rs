@@ -1316,6 +1316,7 @@ impl Chat {
 			transcript:  &self.app.transcript,
 			limits:      self.app.limits(),
 			tray:        false,
+			look:        None,
 			child:       None,
 			now:         10_000,
 			model:       "Model",

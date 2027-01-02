@@ -447,6 +447,8 @@ struct Screen {
 	main:  Main,
 	/// Launch call and a separate node cache while reading its transcript.
 	child: Option<(String, Main)>,
+	/// The name of the tray's card that the user looks closer at.
+	look:  Option<String>,
 	/// The welcome logo's bytes and blob id.
 	logo:  Option<(Vec<u8>, String)>,
 	/// Something changed since the last render.
@@ -569,7 +571,7 @@ impl App {
 				paste:      Paste::new(),
 				escaped:    None,
 			},
-			screen: Screen { main: Main::new(), child: None, logo, dirty: true },
+			screen: Screen { main: Main::new(), child: None, look: None, logo, dirty: true },
 			news: News::new(&launch.tern_version),
 			leave: Leave::default(),
 			home: std::env::home_dir().filter(|home| home.is_absolute()),

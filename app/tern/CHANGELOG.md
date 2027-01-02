@@ -167,7 +167,8 @@ versions (`src/changelog.rs`).
 - In Claude Code ACP chats, `/resume` opens the session list when the agent has no command of its own by that name
 - Streaming replies use less CPU in long chats: the code, table or list above the line being written is no longer drawn again with it
 - An Antigravity subagent's card in the Agents tray says which model and thinking level it runs on (also in `/agents`) and how full its context is, and shows replies without Markdown marks or link targets
-- More than three finished subagents share one card in the Agents tray of agent chats, as in omp chats; click it for the list
+- More than three finished subagents share one card in the Agents tray of agent chats, as in omp chats
+- **Closer look at subagents**: click a card in the Agents tray of an agent chat for what the subagent runs on and its latest steps, as in omp chats; each card shows its current step with the file and changed lines
 
 #### Tabs
 
