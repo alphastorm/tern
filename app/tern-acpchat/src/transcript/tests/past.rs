@@ -624,6 +624,24 @@ fn a_compaction_stays_before_what_a_steered_turn_did_after_it() {
 	assert_eq!(lines(&t), ["> go", "One.", "compacted", "Two.", "> more", "Three."]);
 }
 
+#[test]
+fn a_compaction_stays_above_a_later_steer_without_output_in_between() {
+	for (step, expected) in [
+		(4, ["> go", "One.", "compacted", "> more", "Two."]),
+		(6, ["> go", "One.", "> more", "compacted", "Two."]),
+	] {
+		let mut t = Transcript::new();
+		t.submit("go", 0, 1_000);
+		apply(&mut t, replied(2, "One."), 2_100);
+		t.steer_user(User::new("more".into(), 0, 5_000));
+		apply(&mut t, replied(7, "Two."), 7_100);
+		t.end_turn(End::Response(json!({"stopReason": "end_turn"})), 8_000);
+		let log = json!([checkpoint(step, "for the model")]);
+		t.amend(past(vec![at(step, Kind::Other)], log), CHAT);
+		assert_eq!(lines(&t), expected);
+	}
+}
+
 /// agy's log of a compaction at `index` that read 439k tokens.
 fn checkpoint(index: u64, content: &str) -> Value {
 	json!({"type": "CHECKPOINT", "step_index": index, "status": "DONE", "input_tokens": 3_450,

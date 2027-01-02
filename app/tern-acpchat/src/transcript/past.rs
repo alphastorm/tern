@@ -460,20 +460,6 @@ impl Transcript {
 			0 => u64::MAX,
 			at => at,
 		};
-		let mut turns = self
-			.items
-			.iter()
-			.enumerate()
-			.rev()
-			.filter_map(|(entry, item)| match &item.entry {
-				Entry::Turn(turn) if turn.started <= at => Some((entry, turn)),
-				_ => None,
-			})
-			.peekable();
-		let Some(&(last, turn)) = turns.peek() else {
-			return;
-		};
-		let (end, began) = (turn.blocks.len(), turn.started);
 		let after = |block: &Block| match block {
 			Block::Text(_, Some(id)) => said_at(id).is_some_and(|at| at > step),
 			Block::Tool(tool) => records
@@ -482,12 +468,28 @@ impl Transcript {
 				.any(|record| record.index > step && record.call == tool.id),
 			_ => false,
 		};
-		// A turn that was steered is in parts, which began together.
-		let (entry, mut at) = turns
-			.take_while(|(_, turn)| turn.started == began)
-			.filter_map(|(entry, turn)| Some((entry, turn.blocks.iter().position(after)?)))
-			.last()
-			.unwrap_or((last, end));
+		// The parts of a steered turn share a start, but a later steer
+		// bounds the earlier part even if it has no output after the cut.
+		let (mut began, mut placement, mut steered_after) = (None, None, false);
+		for (entry, item) in self.items.iter().enumerate().rev() {
+			match &item.entry {
+				Entry::User(user) => steered_after |= user.at > at,
+				Entry::Turn(turn) if turn.started <= at => {
+					if *began.get_or_insert(turn.started) != turn.started {
+						break;
+					}
+					let block = turn.blocks.iter().position(after);
+					if placement.is_none() || block.is_some() || steered_after {
+						placement = Some((entry, block.unwrap_or(turn.blocks.len())));
+					}
+					steered_after = false;
+				},
+				_ => {},
+			}
+		}
+		let Some((entry, mut at)) = placement else {
+			return;
+		};
 		let Item { entry: Entry::Turn(turn), rev, .. } = &mut self.items[entry] else {
 			return;
 		};
