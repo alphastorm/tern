@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### omp & agent chats
+
+- **To-do list in view**: Claude Code, Antigravity and other agents' chats keep the list by the composer until it's done, as omp's do; click it to see every item
+
 ### Fixed
 
 #### Windows

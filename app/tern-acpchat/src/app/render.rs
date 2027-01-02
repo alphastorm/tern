@@ -1,5 +1,7 @@
 //! Rendering the whole view: the transcript, the dock and the overlays.
 
+use std::borrow::Cow;
+
 use stencil_acp::{acp, ext::legacy};
 use tern_sdk::{View, ui};
 
@@ -29,6 +31,25 @@ pub(super) fn placeholder(title: Option<&str>, agent: &str) -> ui::Text {
 }
 
 impl App {
+	/// What the working line says: the plan's step, unless the to-do list by the
+	/// composer has it.
+	pub(super) fn working_label(&self) -> Cow<'_, str> {
+		let step = self
+			.transcript
+			.working()
+			.filter(|step| Some(*step) != crate::view::tools::todo_pill_label(self.transcript.todo()));
+		step.map_or_else(
+			|| {
+				if self.prompts.turn.as_ref().is_some_and(|turn| turn.stopping) {
+					stencil_i18n::tr!("app_render.stopping")
+				} else {
+					stencil_i18n::tr!("app_render.working")
+				}
+			},
+			Cow::Borrowed,
+		)
+	}
+
 	/// The active model's name, when the session reports one.
 	pub(super) fn active_model(&self) -> Option<&str> {
 		match select_of(&self.transcript.session.config, &acp::SessionConfigOptionCategory::Model) {
@@ -134,16 +155,7 @@ impl App {
 				.filter(|(_, s)| choices(s).len() > 1)
 				.and_then(|(_, s)| current_name(s)),
 		};
-		let label = self.transcript.working().map_or_else(
-			|| {
-				if self.prompts.turn.as_ref().is_some_and(|turn| turn.stopping) {
-					stencil_i18n::tr!("app_render.stopping")
-				} else {
-					stencil_i18n::tr!("app_render.working")
-				}
-			},
-			std::borrow::Cow::Borrowed,
-		);
+		let label = self.working_label();
 		let usage = self.transcript.session.usage.as_ref();
 		let readonly =
 			self.agent.client.is_none() || self.sign_in.signed_out || self.agent.install.is_some();

@@ -74,31 +74,36 @@ impl Transcript {
 	/// The turn's plan: replaced where it is (an earlier segment of the live
 	/// turn too), else a new block.
 	pub(super) fn plan(&mut self, entries: Vec<acp::PlanEntry>, now: u64) {
-		let earlier = self.segments.iter().rev().copied().find(|&index| {
-			matches!(
-				self.items.get(index).map(|item| &item.entry),
-				Some(Entry::Turn(turn)) if turn.blocks.iter().any(|b| matches!(b, Block::Plan(_)))
-			)
+		let earlier = self.segments.iter().rev().find_map(|&entry| {
+			let Entry::Turn(turn) = self.get(entry)? else {
+				return None;
+			};
+			let block = turn
+				.blocks
+				.iter()
+				.position(|b| matches!(b, Block::Plan(_)))?;
+			Some((entry, block))
 		});
-		if let Some(item) = earlier.and_then(|index| self.items.get_mut(index))
-			&& let Entry::Turn(turn) = &mut item.entry
-			&& let Some(Block::Plan(old)) =
-				turn.blocks.iter_mut().find(|b| matches!(b, Block::Plan(_)))
+		if let Some((entry, block)) = earlier
+			&& let Item { entry: Entry::Turn(turn), rev, .. } = &mut self.items[entry]
 		{
-			*old = entries;
-			item.rev += 1;
+			turn.blocks[block] = Block::Plan(entries);
+			*rev += 1;
+			self.todo = Some(Loc { entry, slot: Slot::Block(block) });
 			return;
 		}
-		self.with_turn(now, |turn, _| {
-			if let Some(Block::Plan(old)) =
-				turn.blocks.iter_mut().find(|b| matches!(b, Block::Plan(_)))
-			{
-				*old = entries;
-			} else {
-				end_thinking(turn, now);
-				turn.blocks.push(Block::Plan(entries));
-			}
-		});
+		self.todo = Some(self.with_turn(now, |turn, entry| {
+			let block =
+				if let Some(block) = turn.blocks.iter().position(|b| matches!(b, Block::Plan(_))) {
+					turn.blocks[block] = Block::Plan(entries);
+					block
+				} else {
+					end_thinking(turn, now);
+					turn.blocks.push(Block::Plan(entries));
+					turn.blocks.len() - 1
+				};
+			Loc { entry, slot: Slot::Block(block) }
+		}));
 	}
 
 	/// A `plan_update`: the plan document of its `planId` is placed in the
@@ -119,20 +124,26 @@ impl Transcript {
 			},
 		};
 		let id = id.0.to_string();
-		if self.plans.contains_key(&id) {
+		let items = matches!(body, PlanBody::Items(_));
+		let at = if let Some(&at) = self.plans.get(&id) {
 			self.with_plan(&id, |doc| {
 				doc.body = body;
 				doc.removed = false;
 			});
-			return;
+			at
+		} else {
+			let doc = PlanDoc { id: id.clone(), body, removed: false };
+			let at = self.with_turn(now, |turn, index| {
+				end_thinking(turn, now);
+				turn.blocks.push(Block::PlanDoc(doc));
+				Loc { entry: index, slot: Slot::Block(turn.blocks.len() - 1) }
+			});
+			self.plans.insert(id, at);
+			at
+		};
+		if items {
+			self.todo = Some(at);
 		}
-		let doc = PlanDoc { id: id.clone(), body, removed: false };
-		let at = self.with_turn(now, |turn, index| {
-			end_thinking(turn, now);
-			turn.blocks.push(Block::PlanDoc(doc));
-			Loc { entry: index, slot: Slot::Block(turn.blocks.len() - 1) }
-		});
-		self.plans.insert(id, at);
 	}
 
 	/// Runs `f` on plan document `id`, bumping its entry's revision; `false`

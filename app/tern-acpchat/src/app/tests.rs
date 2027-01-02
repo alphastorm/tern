@@ -3474,3 +3474,87 @@ fn the_command_list_shows_each_commands_own_icon() {
 	assert_ne!(rewind, "slash");
 	assert_ne!(new, rewind);
 }
+
+#[test]
+fn the_step_is_named_by_the_to_do_list_and_not_by_the_working_line_too() {
+	let mut chat = Chat::agy();
+	chat.submit("work", Delivery::Interrupt);
+	chat.update_in(
+		"s1",
+		json!({"sessionUpdate": "plan", "entries": [
+			{"content": "Read the notes", "priority": "medium", "status": "in_progress"},
+			{"content": "Write the page", "priority": "medium", "status": "pending"},
+		]}),
+	);
+	let dock = format!("{:?}", chat.dock());
+	assert!(dock.contains("Read the notes"), "{dock}");
+	assert_ne!(chat.app.working_label(), "Read the notes");
+}
+
+/// The to-do checklist sent to the dock, if any.
+fn dock_todo(nodes: &[Node<Msg>]) -> Option<&Node<Msg>> {
+	nodes.iter().find_map(|node| {
+		if node.props().get("role").and_then(Value::as_str) == Some("omp.hud.todo") {
+			Some(node)
+		} else {
+			dock_todo(node.child_nodes())
+		}
+	})
+}
+
+#[test]
+fn the_todo_list_is_replaced_on_session_load_and_restored_on_failure() {
+	let mut chat =
+		Chat::with(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+	let plan = |step: &str| {
+		json!({"sessionUpdate": "plan", "entries": [
+			{"content": step, "priority": "medium", "status": "pending"}
+		]})
+	};
+	let todo = |chat: &Chat, step: &str| {
+		let nodes = chat.dock();
+		let list = dock_todo(&nodes).expect("a to-do list");
+		assert_eq!(list.props()["phases"][0]["items"][0]["text"], step);
+	};
+	let load = |p: &Pending| matches!(p, Pending::Load(_));
+	chat.update_in("s1", plan("Original step"));
+	todo(&chat, "Original step");
+
+	chat.app.reopen(acp::SessionId::new("s2"));
+	assert!(dock_todo(&chat.dock()).is_none(), "the old plan must not show during replay");
+	chat.update_in("s2", plan("Partially replayed step"));
+	todo(&chat, "Partially replayed step");
+	chat.reply(load, Err(RpcError::new(-32603, "could not load")));
+	todo(&chat, "Original step");
+
+	chat.app.reopen(acp::SessionId::new("s2"));
+	chat.reply(load, Ok(json!({})));
+	assert!(dock_todo(&chat.dock()).is_none(), "the loaded chat has no plan");
+}
+
+#[test]
+fn an_item_plan_displays_the_step_and_only_the_displayed_step_is_deduped() {
+	let mut chat = Chat::agy();
+	chat.submit("work", Delivery::Interrupt);
+	chat.update_in(
+		"s1",
+		json!({"sessionUpdate": "plan_update", "plan": {"type": "items", "planId": "p1",
+			"entries": [{"content": "Review the API", "priority": "medium", "status": "in_progress"}]
+		}}),
+	);
+	let nodes = chat.dock();
+	let list = dock_todo(&nodes).expect("the item-based plan must show by the composer");
+	assert_eq!(list.props()["phases"][0]["items"][0]["text"], "Review the API");
+	assert_ne!(chat.app.working_label(), "Review the API");
+
+	chat.update_in(
+		"s1",
+		json!({"sessionUpdate": "plan", "entries": [
+			{"content": "Write the guide", "priority": "medium", "status": "pending"}
+		]}),
+	);
+	let nodes = chat.dock();
+	let list = dock_todo(&nodes).expect("the newest plan must show by the composer");
+	assert_eq!(list.props()["phases"][0]["items"][0]["text"], "Write the guide");
+	assert_eq!(chat.app.working_label(), "Review the API", "a different pill must not hide it");
+}

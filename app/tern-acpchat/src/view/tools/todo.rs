@@ -190,6 +190,48 @@ fn task_status(status: Option<&str>) -> ItemStatus {
 	}
 }
 
+/// The newest to-do list as a pill beside the working line (← omp's todo
+/// HUD): its progress and the item the agent is at, the whole list on a click.
+/// It stays as long as something is left to do; once all is done, only to the
+/// end of the turn that did it (`current`).
+pub fn pill(entries: &[acp::PlanEntry], current: bool) -> Option<Node<Msg>> {
+	if entries.is_empty()
+		|| !current
+			&& entries
+				.iter()
+				.all(|entry| matches!(plan_status(entry), ItemStatus::Done | ItemStatus::Dropped))
+	{
+		return None;
+	}
+	let pill = ui::checklist()
+		.key("todo")
+		.role("omp.hud.todo")
+		.mode("hud")
+		.phases(vec![Phase {
+			id:        "plan".into(),
+			title:     None,
+			items:     plan_items(entries),
+			collapsed: None,
+		}]);
+	Some(pill.into())
+}
+
+/// The HUD checklist's label: the first active step, else the first pending
+/// one.
+pub fn pill_label(entries: &[acp::PlanEntry]) -> Option<&str> {
+	let mut pending = None;
+	for entry in entries {
+		match plan_status(entry) {
+			ItemStatus::Active => return Some(&entry.content),
+			ItemStatus::Pending => {
+				pending.get_or_insert(entry.content.as_str());
+			},
+			_ => {},
+		}
+	}
+	pending
+}
+
 /// The plan block of the turn at entry id `entry`: a `todo` tool node keyed
 /// `plan-<entry>`. `live`: the turn is still running.
 pub fn plan(entries: &[acp::PlanEntry], entry: u64, live: bool, fold: Option<bool>) -> Node<Msg> {
@@ -278,17 +320,10 @@ fn plan_items(entries: &[acp::PlanEntry]) -> Vec<ChecklistItem> {
 		.iter()
 		.enumerate()
 		.map(|(i, e)| {
-			let step = e
-				.meta
-				.as_ref()
-				.and_then(|m| m.get(ext::STEP_STATUS)?.as_str());
-			let status = match step {
-				Some("skipped") => ItemStatus::Dropped,
-				Some("failed") => ItemStatus::Blocked,
-				_ => plan_status(&e.status),
-			};
+			let status = plan_status(e);
+			let failed = matches!(status, ItemStatus::Blocked);
 			let mut it = item(i, &e.content, status);
-			if step == Some("failed") {
+			if failed {
 				it.note = Some(
 					Span::new(stencil_i18n::tr!("view_tools_todo.failed").into_owned())
 						.style("error")
@@ -394,11 +429,19 @@ fn checklist(items: Vec<ChecklistItem>) -> Node<Msg> {
 }
 
 /// A plan entry's checklist state.
-const fn plan_status(status: &acp::PlanEntryStatus) -> ItemStatus {
-	match status {
-		acp::PlanEntryStatus::InProgress => ItemStatus::Active,
-		acp::PlanEntryStatus::Completed => ItemStatus::Done,
-		_ => ItemStatus::Pending,
+fn plan_status(entry: &acp::PlanEntry) -> ItemStatus {
+	match entry
+		.meta
+		.as_ref()
+		.and_then(|m| m.get(ext::STEP_STATUS)?.as_str())
+	{
+		Some("skipped") => ItemStatus::Dropped,
+		Some("failed") => ItemStatus::Blocked,
+		_ => match entry.status {
+			acp::PlanEntryStatus::InProgress => ItemStatus::Active,
+			acp::PlanEntryStatus::Completed => ItemStatus::Done,
+			_ => ItemStatus::Pending,
+		},
 	}
 }
 

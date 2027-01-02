@@ -175,25 +175,28 @@ pub fn nodes(cx: &Dock<'_>, dialog: Option<Node<Msg>>) -> Vec<Node<Msg>> {
 	if cx.child.is_none() && (!cx.queued.is_empty() || cx.steering.is_some()) {
 		nodes.push(queue(cx.steering, cx.queued));
 	}
-	if cx.busy.is_some() || running > 0 || observed {
+	let todo = match cx.child {
+		None => view::tools::todo_pill(cx.transcript.todo(), cx.transcript.todo_is_current()),
+		Some(_) => None,
+	};
+	if cx.busy.is_some() || running > 0 || observed || todo.is_some() {
 		let mut status = ui::col().key("hud").role("omp.hud.status");
 		if cx.child.is_none()
 			&& let Some(busy) = &cx.busy
 		{
 			status = status.child(working(busy));
 		}
-		if tray || first.is_some() {
-			nodes.push(
-				ui::row()
-					.key("activity")
-					.role("omp.hud.activity")
-					.align("center")
-					.child(status)
-					.into(),
-			);
-		} else {
-			nodes.push(status.into());
-		}
+		// The working clock is keyed within this row even before a plan arrives.
+		let row = ui::row()
+			.key("activity")
+			.role("omp.hud.activity")
+			.align("center")
+			.gap("sm")
+			.child(status);
+		nodes.push(match todo {
+			Some(todo) => row.child(todo).into(),
+			None => row.into(),
+		});
 	}
 	if let Some(first) = first {
 		let mut list = ui::col().key("jobs").role("omp.hud.jobs");
@@ -806,7 +809,10 @@ fn reset_time(at: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+	use serde_json::json;
+
 	use super::*;
+	use crate::view::tools::testkit::{end, live};
 
 	/// A five-hour limit with `status` and `utilization`.
 	fn limit(status: LimitStatus, utilization: Option<f64>) -> RateLimit {
@@ -845,12 +851,20 @@ mod tests {
 
 	/// The dock of an idle chat over `transcript` at t=10s.
 	fn dock_nodes(transcript: &Transcript, composer: &Composer) -> Vec<Node<Msg>> {
+		dock_nodes_with_busy(transcript, composer, None)
+	}
+
+	fn dock_nodes_with_busy(
+		transcript: &Transcript,
+		composer: &Composer,
+		busy: Option<Busy<'_>>,
+	) -> Vec<Node<Msg>> {
 		let cx = Dock {
 			composer,
 			placeholder: "".into(),
 			sendable: true,
 			readonly: false,
-			busy: None,
+			busy,
 			queued: &[],
 			steering: None,
 			account: None,
@@ -1113,5 +1127,130 @@ mod tests {
 			("row", None),
 			("row", Some("omp.working.stop")),
 		]);
+	}
+
+	#[test]
+	fn the_to_do_list_stays_by_the_composer_while_something_is_left() {
+		let steps = |statuses: [&str; 2]| {
+			let steps: Vec<Value> = ["Read", "Edit"]
+				.into_iter()
+				.zip(statuses)
+				.map(|(title, status)| json!({"title": title, "status": status}))
+				.collect();
+			json!({"sessionUpdate": "tool_call", "toolCallId": "s", "name": "update_steps",
+				"kind": "other", "title": "Run update_steps", "rawInput": {"steps": steps}})
+		};
+		let pill = |t: &Transcript| {
+			let nodes = dock_nodes(t, &Composer::new(crate::history::History::default()));
+			let list = nodes
+				.iter()
+				.flat_map(|n| with_role(n, "omp.hud.todo"))
+				.next()?;
+			assert_eq!(list.props()["mode"], "hud");
+			let items = list.props()["phases"][0]["items"].as_array()?;
+			Some(
+				items
+					.iter()
+					.map(|item| item["status"].as_str().unwrap_or("?"))
+					.collect::<Vec<_>>()
+					.join(" "),
+			)
+		};
+		let mut t = live();
+		assert_eq!(pill(&t), None, "no list yet");
+		apply(&mut t, steps(["done", "in_progress"]), 1_000);
+		assert_eq!(pill(&t).as_deref(), Some("done active"));
+		end(&mut t);
+		assert_eq!(pill(&t).as_deref(), Some("done active"), "between turns");
+		apply(&mut t, steps(["done", "skipped"]), 2_000);
+		assert_eq!(pill(&t), None, "nothing is left");
+	}
+
+	#[test]
+	fn a_finished_to_do_list_goes_with_its_turn() {
+		let shown = |t: &Transcript| {
+			let composer = Composer::new(crate::history::History::default());
+			let busy = Some(Busy { label: "Working", age: 0 });
+			let nodes = dock_nodes_with_busy(t, &composer, busy);
+			nodes
+				.iter()
+				.any(|node| !with_role(node, "omp.hud.todo").is_empty())
+		};
+		let mut t = live();
+		apply(
+			&mut t,
+			json!({"sessionUpdate": "tool_call", "toolCallId": "s", "name": "update_steps",
+				"kind": "other", "title": "Run update_steps",
+				"rawInput": {"steps": [{"title": "Read", "status": "done"}]}}),
+			1_000,
+		);
+		assert!(shown(&t), "to the end of the turn that finished it");
+		end(&mut t);
+		t.submit("next", 0, 2_000);
+		assert!(!shown(&t), "it says nothing about this one");
+	}
+
+	#[test]
+	fn the_working_clock_keeps_its_key_when_the_first_plan_arrives() {
+		fn clock_path(nodes: &[Node<Msg>]) -> Option<Vec<&str>> {
+			nodes.iter().find_map(|node| {
+				let key = node.props()["key"].as_str()?;
+				let mut path = if node.kind() == "elapsed" {
+					Vec::new()
+				} else {
+					clock_path(node.child_nodes())?
+				};
+				path.push(key);
+				Some(path)
+			})
+		}
+		let mut t = live();
+		let composer = Composer::new(crate::history::History::default());
+		let dock = |t: &Transcript| {
+			dock_nodes_with_busy(t, &composer, Some(Busy { label: "Working", age: 30_000 }))
+		};
+		let before = dock(&t);
+		apply(
+			&mut t,
+			json!({"sessionUpdate": "plan", "entries": [
+				{"content": "Read the files", "priority": "medium", "status": "in_progress"}
+			]}),
+			31_000,
+		);
+		let after = dock(&t);
+		assert!(
+			after
+				.iter()
+				.any(|n| !with_role(n, "omp.hud.todo").is_empty())
+		);
+		assert_eq!(
+			clock_path(&before).expect("working clock"),
+			clock_path(&after).expect("working clock")
+		);
+	}
+
+	#[test]
+	fn a_failed_plan_step_remains_visible_between_turns() {
+		let mut t = live();
+		apply(
+			&mut t,
+			json!({"sessionUpdate": "tool_call", "toolCallId": "s", "name": "update_steps",
+			"kind": "other", "title": "Run update_steps", "rawInput": {"steps": [
+				{"title": "Read the files", "status": "done"},
+				{"title": "Run the tests", "status": "failed"}
+			]}}),
+			1_000,
+		);
+		end(&mut t);
+		let composer = Composer::new(crate::history::History::default());
+		let nodes = dock_nodes(&t, &composer);
+		let todo = nodes
+			.iter()
+			.flat_map(|n| with_role(n, "omp.hud.todo"))
+			.next()
+			.expect("a failed step is still unfinished");
+		let items = &todo.props()["phases"][0]["items"];
+		assert_eq!(items[0]["status"], "done");
+		assert_eq!(items[1]["status"], "blocked");
 	}
 }

@@ -534,6 +534,8 @@ pub struct Transcript {
 	compactions:   HashMap<String, Loc>,
 	/// Where each plan document is, by `planId`.
 	plans:         HashMap<String, Loc>,
+	/// The turn block holding the newest to-do list.
+	todo:          Option<Loc>,
 	/// Inter-session messages, by (the session they were seen on, empty for
 	/// the open one; `messageId`).
 	relays:        HashMap<(String, String), Relay>,
@@ -714,6 +716,7 @@ impl Transcript {
 		self.threads.clear();
 		self.compactions.retain(|_, loc| loc.entry < keep);
 		self.plans.retain(|_, loc| loc.entry < keep);
+		self.todo = None;
 		self.relays.clear();
 		self.unplaced.clear();
 		self.agents.clear();
@@ -781,6 +784,28 @@ impl Transcript {
 						})
 					})
 			})
+	}
+
+	/// The latest checklist in this transcript, while it still exists.
+	pub fn todo(&self) -> &[acp::PlanEntry] {
+		let Some(Loc { entry, slot: Slot::Block(block) }) = self.todo else {
+			return &[];
+		};
+		let Some(Entry::Turn(turn)) = self.get(entry) else {
+			return &[];
+		};
+		match turn.blocks.get(block) {
+			Some(
+				Block::Plan(entries)
+				| Block::PlanDoc(PlanDoc { body: PlanBody::Items(entries), removed: false, .. }),
+			) => entries,
+			_ => &[],
+		}
+	}
+
+	/// Whether the running turn wrote that checklist.
+	pub fn todo_is_current(&self) -> bool {
+		self.todo.is_some_and(|loc| Some(loc.entry) == self.live)
 	}
 
 	/// Pushes the user's entry and starts a live turn.
@@ -903,6 +928,7 @@ impl Transcript {
 			.values_mut()
 			.chain(self.compactions.values_mut())
 			.chain(self.plans.values_mut())
+			.chain(&mut self.todo)
 		{
 			shift(&mut loc.entry);
 		}
@@ -942,6 +968,7 @@ impl Transcript {
 		self.tools.retain(|_, loc| kept(loc.entry));
 		self.compactions.retain(|_, loc| kept(loc.entry));
 		self.plans.retain(|_, loc| kept(loc.entry));
+		self.todo.take_if(|loc| !kept(loc.entry));
 		let tools = &self.tools;
 		self.threads.retain(|_, parent| tools.contains_key(parent));
 		self.agents.retain(|agent| tools.contains_key(&agent.call));
@@ -954,6 +981,7 @@ impl Transcript {
 			.values_mut()
 			.chain(self.compactions.values_mut())
 			.chain(self.plans.values_mut())
+			.chain(&mut self.todo)
 		{
 			if loc.entry > index {
 				loc.entry -= gone;
