@@ -15,6 +15,10 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 #### omp & agent chats
 
 - During a long turn, an Antigravity chat kept showing the plan limits from before it; they now refresh as tools report activity, at most every five minutes
