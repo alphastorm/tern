@@ -130,7 +130,7 @@ fn a_lone_nearly_flat_count_gets_no_bars() {
 		let [a, b, c] = cells;
 		let table =
 			format!("| Run | Tests |\n|-|-|\n| alpha | {a} |\n| beta | {b} |\n| gamma | {c} |");
-		assert!(drawings(&with_charts(&table, false)).is_empty(), "{cells:?}");
+		assert!(drawings(&with_charts(&table, false, false)).is_empty(), "{cells:?}");
 		let trend = table
 			.replace("alpha", "Mon")
 			.replace("beta", "Tue")
@@ -269,6 +269,7 @@ fn long_titles_break_into_two_lines() {
 		"| Run | Distinct items @0.45 | Distinct items @0.52 | Hits |\n|-|-|-|-|\n| a | 1 | 4 | 7 \
 		 |\n| b | 2 | 5 | 8 |\n| c | 3 | 6 | 9 |\n",
 		false,
+		false,
 	);
 	let svg = drawings(&out).remove(0);
 	for part in [">Distinct<", ">items @0.45<", ">items @0.52<", ">Hits<"] {
@@ -330,23 +331,23 @@ fn sequences_plot_in_reading_order() {
 #[test]
 fn a_chart_follows_its_table_and_keeps_the_rest() {
 	let text = format!("Costs:\n\n{TABLE}\nThen [more][m].\n\n[m]: https://example.com\n");
-	let out = with_charts(&text, false);
+	let out = with_charts(&text, false, false);
 	assert_eq!(drawings(&out).len(), 1);
 	let (before, after) = out.split_once("```svg\n").expect("a fence");
 	let (_, after) = after.split_once("\n```\n\n").expect("a closed fence");
 	assert_eq!(format!("{before}{after}"), text);
 	assert!(before.ends_with("| c | $9 |\n\n"));
 	// A table ending the text without a line end still ends before the fence.
-	assert_eq!(drawings(&with_charts(TABLE.trim_end(), false)).len(), 1);
+	assert_eq!(drawings(&with_charts(TABLE.trim_end(), false, false)).len(), 1);
 }
 
 #[test]
 fn a_table_still_being_written_waits_for_its_end() {
-	assert!(matches!(with_charts(TABLE, true), Cow::Borrowed(_)));
+	assert!(matches!(with_charts(TABLE, true, false), Cow::Borrowed(_)));
 	let mut drawn = false;
 	let text = format!("{TABLE}\nAnd so on.\n\nDone.");
 	for end in 0..=text.len() {
-		let out = with_charts(&text[..end], true);
+		let out = with_charts(&text[..end], true, false);
 		let now = !drawings(&out).is_empty();
 		assert!(now || !drawn, "the chart went away at {end}");
 		drawn = now;
@@ -362,7 +363,7 @@ fn tables_in_code_and_ones_the_agent_drew_get_no_chart() {
 		format!("{TABLE}\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n```\n"),
 		"a | b, and no table".to_owned(),
 	] {
-		assert!(matches!(with_charts(&text, false), Cow::Borrowed(_)), "{text}");
+		assert!(matches!(with_charts(&text, false, false), Cow::Borrowed(_)), "{text}");
 	}
 }
 
@@ -370,7 +371,7 @@ fn tables_in_code_and_ones_the_agent_drew_get_no_chart() {
 fn labels_cannot_break_out_of_the_drawing() {
 	let text = "| Flag | Uses |\n|-|-|\n| `<b> & \"q\"` | 1 |\n| ``a ``` b`` | 2 |\n| \
 	            日本語の長いラベル日本語の長いラベル日本語 | 3 |\n";
-	let out = with_charts(text, false);
+	let out = with_charts(text, false, false);
 	let [svg] = &drawings(&out)[..] else {
 		panic!("not one drawing in {out}");
 	};
@@ -384,7 +385,7 @@ fn an_axis_spans_its_values_on_round_ticks() {
 	let svg = |cells: [&str; 3]| {
 		let [a, b, c] = cells;
 		let table = format!("| Day | V |\n|-|-|\n| Mon | {a} |\n| Tue | {b} |\n| Wed | {c} |\n");
-		drawings(&with_charts(&table, false)).remove(0)
+		drawings(&with_charts(&table, false, false)).remove(0)
 	};
 	let far = svg(["97%", "98%", "99%"]);
 	assert!(far.contains(">97.0%<") && far.contains(">99.0%<") && !far.contains(">0.0%<"), "{far}");
@@ -392,4 +393,141 @@ fn an_axis_spans_its_values_on_round_ticks() {
 	assert!(money.contains(">−$1k<") && money.contains(">$3k<"), "{money}");
 	let times = svg(["800 ms", "1.2 s", "2 s"]);
 	assert!(times.contains(">0.0 s<") && times.contains(">2.0 s<"), "{times}");
+}
+
+#[test]
+fn names_that_start_alike_still_differ_once_cut() {
+	let drawn = |names: [&str; 4]| {
+		let rows = [1, 2, 3, 4]
+			.map(|n| format!("| {} | {n} |\n", names[n - 1]))
+			.concat();
+		let table = format!("| Run | Score |\n|-|-|\n{rows}");
+		drawings(&with_charts(&table, false, false)).remove(0)
+	};
+	// Ends that differ, and a part in the middle.
+	let svg = drawn([
+		"reader-large-offline-int8-cosine-step-1000",
+		"reader-large-offline-int8-cosine-step-2000",
+		"Encoder (1280 wide, 124 frames) / int8 and the default attention",
+		"Encoder (1280 wide, 124 frames) / bf16 and the default attention",
+	]);
+	for part in ["step-1000<", "step-2000<", "…int8 and the", "…bf16 and the"] {
+		assert!(svg.contains(part), "{part} in {svg}");
+	}
+	// Others keep their start, also next to one that ends in an ellipsis.
+	let svg = drawn(["Build of the chat and all it needs", "Tests of it", "Te…", "Lint"]);
+	assert!(svg.contains(">Build of the chat and all it…<"), "{svg}");
+}
+
+/// A text in a drawing: what it says and the box it takes at most.
+#[derive(Debug)]
+struct Said<'a> {
+	text:   &'a str,
+	left:   f64,
+	right:  f64,
+	middle: f64,
+}
+
+/// Attribute `name` of the element `tag` starts with.
+fn attribute<'a>(tag: &'a str, name: &str) -> &'a str {
+	tag.split_once(&format!("{name}=\""))
+		.and_then(|(_, rest)| rest.split('"').next())
+		.unwrap_or_else(|| panic!("no {name} in {tag}"))
+}
+
+fn said(svg: &str) -> Vec<Said<'_>> {
+	let number = |tag, name| -> f64 { attribute(tag, name).parse().expect("a number") };
+	svg.split("<text ")
+		.skip(1)
+		.map(|element| {
+			let (tag, rest) = element.split_once('>').expect("a tag");
+			let text = rest.split('<').next().unwrap_or_default();
+			let (x, wide) = (number(tag, "x"), text.chars().count() as f64 * 6.8);
+			let left = match attribute(tag, "text-anchor") {
+				"start" => x,
+				"middle" => x - wide / 2.0,
+				_ => x - wide,
+			};
+			Said { text, left, right: left + wide, middle: number(tag, "y") }
+		})
+		.collect()
+}
+
+#[test]
+fn a_phone_gets_every_name_and_figure_in_drawings_its_screen_holds() {
+	let table = |head: &str, rows: usize, row: &dyn Fn(usize) -> String| {
+		let rule = "|-".repeat(head.matches('|').count() - 1);
+		format!("{head}\n{rule}|\n{}", (0..rows).map(row).collect::<String>())
+	};
+	let wide = "| Build | Startup | Recall | Requests | Peak memory | Cost per day |";
+	for (table, cells) in [
+		(
+			table(wide, 7, &|i| {
+				format!(
+					"| Reader large, batch of {i}, offline | 1{i}.5 s | 0.{}1 | {} | {i}.25 GiB | \
+					 $4{i} |\n",
+					i + 2,
+					1_200 + i * 40,
+				)
+			}),
+			true,
+		),
+		// More rows than a screen holds.
+		(
+			table("| Crate | Build |", 24, &|i| format!("| crate {i} with its docs | {i}.5 s |\n")),
+			true,
+		),
+		(
+			table("| Host | CPU | Free | Disk |", 4, &|i| {
+				format!("| h{i} | 1{i}% | {i}.5 GiB | 2{i} GB (fast) |\n")
+			}),
+			true,
+		),
+		(
+			"| What is measured | Before | After |\n|-|-|-|\n| Cold start of the service | 12.4 s | \
+			 3.1 s |\n| Memory of an idle worker | 2.5 GiB | 310 MiB |\n| Lines in the lock file | \
+			 12,000 | 7,000 |"
+				.to_owned(),
+			false,
+		),
+		(
+			"| Power limit | Clock | Draw at the wall |\n|-|-|-|\n| 500 W (before) | 1,987 MHz | \
+			 ~730 W |\n| 575 W (stock) | 2,602 MHz | ~805 W |\n| 600 W (most) | 2,745–2,835 MHz | \
+			 ~830 W |"
+				.to_owned(),
+			false,
+		),
+	] {
+		let phone = with_charts(&table, false, true);
+		let phone = drawings(&phone);
+		assert!(!phone.is_empty(), "no chart for {table}");
+		for svg in &phone {
+			let size = |name| attribute(svg, name).parse::<f64>().expect("a size");
+			let (width, height) = (size("width"), size("height"));
+			assert!(width <= 304.0 && height <= 560.0, "{width} × {height} for {table}");
+			let texts = said(svg);
+			for (i, a) in texts.iter().enumerate() {
+				let inside = a.left >= 0.0 && a.right <= width && a.middle < height;
+				assert!(inside && !a.text.contains('…'), "{a:?} in {width} × {height}");
+				for b in &texts[i + 1..] {
+					let apart = (a.middle - b.middle).abs() >= 12.0;
+					assert!(apart || a.right <= b.left || b.right <= a.left, "{a:?} covers {b:?}");
+				}
+			}
+		}
+		let texts: Vec<&str> = phone
+			.iter()
+			.flat_map(|svg| said(svg))
+			.map(|t| t.text)
+			.collect();
+		for cell in table
+			.lines()
+			.skip(2)
+			.filter(|_| cells)
+			.flat_map(|l| l.split('|'))
+		{
+			let cell = cell.trim();
+			assert!(cell.is_empty() || texts.contains(&cell), "{cell} is missing in {texts:?}");
+		}
+	}
 }

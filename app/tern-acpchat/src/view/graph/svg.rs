@@ -35,28 +35,65 @@ const LABELS: f64 = 200.0;
 /// The room a panel's bars get: one panel, then one of several.
 const WIDE: f64 = 300.0;
 const NARROW: f64 = 72.0;
-/// The width panels wrap at.
+/// The width panels wrap at, and the one in a narrow pane: a figure on a
+/// screen 390 wide has 306 for its drawing.
 const WRAP: f64 = 720.0;
+const PHONE: f64 = 296.0;
+/// The tallest a drawing gets in a narrow pane: a figure is scaled down to
+/// the screen's height as well.
+const TALL: f64 = 560.0;
 /// A line plot's size, its labels aside.
 const PLOT: (f64, f64) = (460.0, 132.0);
 /// The palette series take in turn.
 const COLORS: [&str; 6] = ["c1", "c2", "c3", "c4", "c5", "c6"];
 
-/// The SVG document drawing `plan`, on one line.
-pub fn draw(plan: &Plan) -> String {
-	let mut body = String::new();
-	let (width, height) = if plan.ordered {
-		lines(&mut body, plan)
+/// The SVG documents drawing `plan`, each on one line: a single one, or in a
+/// `narrow` pane as many as it takes to keep their text readable.
+pub fn draw(plan: &Plan, narrow: bool) -> Vec<String> {
+	let sheets = if plan.ordered {
+		lines(plan, narrow)
 	} else {
-		bars(&mut body, plan)
+		bars(plan, narrow)
 	};
 	let names: Vec<&str> = plan.measures.iter().map(|m| m.name.as_str()).collect();
-	format!(
-		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" \
-		 viewBox=\"0 0 {width:.0} {height:.0}\" role=\"img\" aria-label=\"{}\" \
-		 font-size=\"{FONT}\">{body}</svg>",
-		escape(&format!("{}: {}", plan.axis, names.join(", ")))
-	)
+	let label = escape(&format!("{}: {}", plan.axis, names.join(", ")));
+	sheets
+		.into_iter()
+		.map(|Sheet { body, width, height }| {
+			let height = height + PAD;
+			format!(
+				"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" \
+				 height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\" role=\"img\" \
+				 aria-label=\"{label}\" font-size=\"{FONT}\">{body}</svg>"
+			)
+		})
+		.collect()
+}
+
+/// One drawing, filled from the top.
+#[derive(Default)]
+struct Sheet {
+	body:   String,
+	width:  f64,
+	/// Where its last part ends.
+	height: f64,
+}
+
+/// The sheet for a part `height` tall, and where the part starts on it: `gap`
+/// below the last one, or on a new sheet when the last would outgrow [`TALL`]
+/// in a `narrow` pane.
+fn part(sheets: &mut Vec<Sheet>, height: f64, gap: f64, narrow: bool) -> (&mut Sheet, f64) {
+	let below = sheets
+		.last()
+		.map(|last| last.height + gap)
+		.filter(|y| !narrow || y + height + PAD <= TALL);
+	if below.is_none() {
+		sheets.push(Sheet::default());
+	}
+	let y = below.unwrap_or(PAD);
+	let sheet = sheets.last_mut().expect("the one pushed or kept");
+	sheet.height = y + height;
+	(sheet, y)
 }
 
 /// A measure's column of bars.
@@ -72,92 +109,164 @@ struct Panel<'a> {
 	width:   f64,
 }
 
-/// Draws bars, panels side by side and wrapped below the labels again when
-/// they outgrow [`WRAP`]; returns the drawing's size.
-fn bars(out: &mut String, plan: &Plan) -> (f64, f64) {
-	let domains = domains(&plan.measures);
-	let bar = if plan.measures.len() == 1 {
-		WIDE
-	} else {
-		NARROW
-	};
-	let label = plan
-		.labels
+/// Where a table row's name and its bars go.
+struct Rows {
+	/// The widest a name gets.
+	label:  f64,
+	/// Where the first panel starts.
+	left:   f64,
+	/// The room a panel's bars get.
+	bar:    f64,
+	/// A row's height, and from its top the middle of its name and its bars.
+	height: f64,
+	name:   f64,
+	bars:   f64,
+}
+
+impl Rows {
+	/// Names in a column beside the bars. In a `narrow` pane where that leaves
+	/// less than [`NARROW`] beside the widest of `figures`, above them.
+	fn new(plan: &Plan, figures: &[f64], narrow: bool) -> Self {
+		let longest = plan
+			.labels
+			.iter()
+			.map(|l| text_width(l))
+			.fold(0.0, f64::max);
+		let label = longest.min(LABELS);
+		let bar = if plan.measures.len() == 1 {
+			WIDE
+		} else {
+			NARROW
+		};
+		let left = PAD + label + GAP;
+		let middle = ROW / 2.0;
+		let beside = Self { label, left, bar, height: ROW, name: middle, bars: middle };
+		if !narrow {
+			return beside;
+		}
+		let room = PHONE - 8.0 - figures.iter().copied().fold(0.0, f64::max);
+		// Panels take the whole width where few would stand side by side; all
+		// do, for bars of one kind compare across panels.
+		let sized = |left: f64| {
+			let pairs = figures.as_chunks::<2>().0;
+			let beside = |[a, b]: &&[f64; 2]| left + a + b + 2.0 * (NARROW + 8.0) + GAP <= PHONE;
+			let fit = pairs.iter().filter(beside).count();
+			if fit > 0 && 2 * fit >= pairs.len() {
+				NARROW
+			} else {
+				(room - left).min(WIDE)
+			}
+		};
+		if room - left >= NARROW {
+			return Self { bar: sized(left), ..beside };
+		}
+		Self {
+			label:  longest.min(PHONE - PAD),
+			left:   PAD,
+			bar:    sized(PAD),
+			height: ROW + LEAD,
+			name:   LEAD / 2.0,
+			bars:   LEAD + BAR * 0.75,
+		}
+	}
+}
+
+/// Draws bars, panels side by side and wrapped below the names again when
+/// they outgrow [`WRAP`], or [`PHONE`] in a `narrow` pane.
+fn bars(plan: &Plan, narrow: bool) -> Vec<Sheet> {
+	let figures: Vec<f64> = plan
+		.measures
 		.iter()
-		.map(|l| text_width(l))
-		.fold(0.0, f64::max)
-		.min(LABELS);
+		.map(|m| {
+			m.numbers()
+				.map(|n| text_width(&n.text))
+				.fold(0.0, f64::max)
+				.min(FIGURE)
+		})
+		.collect();
+	let rows = Rows::new(plan, &figures, narrow);
+	let names = names(&plan.labels, rows.label);
+	let bar = rows.bar;
+	let (wrap, most) = if narrow {
+		(PHONE, ((TALL - 2.0 * PAD - HEAD - LEAD) / rows.height) as usize)
+	} else {
+		(WRAP, plan.labels.len())
+	};
+	let widest = TITLE.min(wrap - rows.left);
 	let panels: Vec<Panel<'_>> = plan
 		.measures
 		.iter()
-		.zip(domains)
-		.map(|(measure, domain)| {
-			let figures = measure
-				.numbers()
-				.map(|n| text_width(&n.text))
-				.fold(0.0, f64::max)
-				.min(FIGURE);
+		.zip(domains(&plan.measures))
+		.zip(figures)
+		.map(|((measure, domain), figures)| {
 			let width = bar + 8.0 + figures;
 			let title = title(&measure.name, width);
-			let named = text_width(title.0).max(text_width(title.1)).min(TITLE);
+			let named = text_width(title.0).max(text_width(title.1)).min(widest);
 			Panel { measure, domain, title, figures, width: width.max(named) }
 		})
 		.collect();
-	let (mut width, mut y) = (0.0_f64, PAD);
+	let mut sheets = Vec::new();
 	let mut rest = &panels[..];
 	while !rest.is_empty() {
-		let mut x = PAD + label;
+		let mut x = rows.left;
 		let mut fits = 0;
 		for panel in rest {
-			if fits > 0 && x + GAP + panel.width > WRAP {
+			if fits > 0 && x + panel.width > wrap {
 				break;
 			}
-			x += GAP + panel.width;
+			x += panel.width + GAP;
 			fits += 1;
 		}
-		width = width.max(x + PAD);
 		let (row, later) = rest.split_at(fits);
 		rest = later;
 		let second = row.iter().any(|p| !p.title.1.is_empty());
 		let head = if second { HEAD + LEAD } else { HEAD };
-		for (i, name) in plan.labels.iter().enumerate() {
-			let at = y + ROW.mul_add(i as f64, head) + ROW / 2.0;
-			text(out, PAD, at, "start", "fg", &fit(name, label));
-		}
-		let mut x = PAD + label;
-		for &Panel { measure, domain: (low, high), title: (first, second), figures, width } in row {
-			x += GAP;
-			// One line stands right above the bars.
-			let last = y + head - HEAD / 2.0;
-			if second.is_empty() {
-				text(out, x, last, "start", "muted", &fit(first, width));
-			} else {
-				text(out, x, last - LEAD, "start", "muted", &fit(first, width));
-				text(out, x, last, "start", "muted", &fit(second, width));
+		for (i, names) in names.chunks(most).enumerate() {
+			let above = i * most;
+			let height = rows.height.mul_add(names.len() as f64, head);
+			let (sheet, y) = part(&mut sheets, height, GAP, narrow);
+			sheet.width = sheet.width.max(x - GAP + PAD).max(PAD + rows.label + PAD);
+			let out = &mut sheet.body;
+			let top = |i: usize| y + rows.height.mul_add(i as f64, head);
+			for (i, name) in names.iter().enumerate() {
+				text(out, PAD, top(i) + rows.name, "start", "fg", name);
 			}
-			let place = |v: f64| x + (v - low) / (high - low) * bar;
-			for (i, value) in measure.values.iter().enumerate() {
-				let at = y + ROW.mul_add(i as f64, head) + ROW / 2.0;
-				let end = x + bar + 8.0 + figures;
-				let Some(n) = value else {
-					text(out, end, at, "end", "muted", "–");
-					continue;
-				};
-				let (from, to) = (place(n.value.min(0.0)), place(n.value.max(0.0)));
-				let _ = write!(
-					out,
-					"<rect x=\"{from:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{BAR}\" rx=\"2\" \
-					 fill=\"var(--c1)\"/>",
-					at - BAR / 2.0,
-					(to - from).max(1.0),
-				);
-				text(out, end, at, "end", "fg", &fit(&n.text, figures));
+			let mut x = rows.left;
+			for panel in row {
+				let &Panel { measure, domain: (low, high), title: (first, second), figures, width } =
+					panel;
+				// One line stands right above the bars.
+				let last = y + head - HEAD / 2.0;
+				if second.is_empty() {
+					text(out, x, last, "start", "muted", &fit(first, width));
+				} else {
+					text(out, x, last - LEAD, "start", "muted", &fit(first, width));
+					text(out, x, last, "start", "muted", &fit(second, width));
+				}
+				let place = |v: f64| x + (v - low) / (high - low) * bar;
+				let values = measure.values[above..].iter().take(names.len());
+				for (i, value) in values.enumerate() {
+					let at = top(i) + rows.bars;
+					let end = x + bar + 8.0 + figures;
+					let Some(n) = value else {
+						text(out, end, at, "end", "muted", "–");
+						continue;
+					};
+					let (from, to) = (place(n.value.min(0.0)), place(n.value.max(0.0)));
+					let _ = write!(
+						out,
+						"<rect x=\"{from:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{BAR}\" rx=\"2\" \
+						 fill=\"var(--c1)\"/>",
+						at - BAR / 2.0,
+						(to - from).max(1.0),
+					);
+					text(out, end, at, "end", "fg", &fit(&n.text, figures));
+				}
+				x += width + GAP;
 			}
-			x += width;
 		}
-		y += ROW.mul_add(plan.labels.len() as f64, head) + if rest.is_empty() { PAD } else { GAP };
 	}
-	(width, y)
+	sheets
 }
 
 /// The value range of each measure's bars, from zero; measures that compare
@@ -196,10 +305,9 @@ fn groups(measures: &[Measure]) -> Vec<Vec<usize>> {
 	groups
 }
 
-/// Draws a plot per group of measures, one under another; returns the
-/// drawing's size.
-fn lines(out: &mut String, plan: &Plan) -> (f64, f64) {
-	let (w, h) = PLOT;
+/// Draws a plot per group of measures, one under another, as wide as
+/// [`PHONE`] in a `narrow` pane.
+fn lines(plan: &Plan, narrow: bool) -> Vec<Sheet> {
 	let plots: Vec<(Vec<usize>, Axis)> = groups(&plan.measures)
 		.into_iter()
 		.map(|group| {
@@ -215,36 +323,61 @@ fn lines(out: &mut String, plan: &Plan) -> (f64, f64) {
 			.map(|(_, label)| text_width(&label))
 			.fold(0.0, f64::max);
 	let n = plan.labels.len();
-	let at = |i: usize| left + w * i as f64 / (n - 1) as f64;
 	let label = plan
 		.labels
 		.iter()
 		.map(|l| text_width(l))
 		.fold(0.0, f64::max)
-		.min(LABELS);
-	let step = (((label + GAP) * (n - 1) as f64 / w).ceil() as usize).max(1);
+		.min(if narrow { PHONE / 3.0 } else { LABELS });
 	// Half of the outer labels hangs over the plot's ends.
-	let width = left + w + PAD.max(label / 2.0);
-	let mut y = PAD;
+	let first = text_width(&plan.labels[0]).min(label);
+	let (left, right) = (left.max(first / 2.0), PAD.max(label / 2.0));
+	let h = PLOT.1;
+	let w = if narrow {
+		PHONE + PAD - left - right
+	} else {
+		PLOT.0
+	};
+	let at = |i: usize| left + w * i as f64 / (n - 1) as f64;
+	let gap = if narrow { GAP / 2.0 } else { GAP };
+	let step = (((label + gap) * (n - 1) as f64 / w).ceil() as usize).max(1);
+	// The names above a plot have its width, on a phone the whole one.
+	let (start, end) = if narrow {
+		(PAD, PHONE)
+	} else {
+		(left, left + w)
+	};
+	let mut sheets = Vec::new();
 	for (group, axis) in plots {
-		let mut x = left;
-		for (color, &i) in COLORS.iter().zip(&group) {
-			let name = fit(&plan.measures[i].name, w - 14.0);
-			let wide = 14.0 + text_width(&name);
-			if x > left && x + wide > left + w {
-				x = left;
-				y += HEAD;
-			}
+		let (mut x, mut row) = (start, 0.0);
+		let names: Vec<(f64, f64, String)> = group
+			.iter()
+			.map(|&i| {
+				let name = fit(&plan.measures[i].name, end - start - 14.0);
+				let wide = 14.0 + text_width(&name);
+				if x > start && x + wide > end {
+					x = start;
+					row += HEAD;
+				}
+				let here = x;
+				x += wide + GAP;
+				(here, row + HEAD / 2.0, name)
+			})
+			.collect();
+		let head = row + HEAD + 8.0;
+		let (sheet, top) = part(&mut sheets, head + h + HEAD, ROW, narrow);
+		sheet.width = left + w + right;
+		let out = &mut sheet.body;
+		for (color, (x, y, name)) in COLORS.iter().zip(&names) {
 			let _ = write!(
 				out,
 				"<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"4\" fill=\"var(--{color})\"/>",
 				x + 4.0,
-				y + HEAD / 2.0,
+				top + y,
 			);
-			text(out, x + 14.0, y + HEAD / 2.0, "start", "muted", &name);
-			x += wide + GAP;
+			text(out, x + 14.0, top + y, "start", "muted", name);
 		}
-		y += HEAD + 8.0;
+		let y = top + head;
 		let place = |v: f64| y + h - (v - axis.low) / (axis.high - axis.low) * h;
 		for (value, label) in axis.ticks() {
 			let _ = write!(
@@ -269,9 +402,8 @@ fn lines(out: &mut String, plan: &Plan) -> (f64, f64) {
 		for (i, name) in plan.labels.iter().enumerate().step_by(step) {
 			text(out, at(i), y + h + HEAD * 0.75, "middle", "muted", &fit(name, label));
 		}
-		y += h + HEAD + ROW;
 	}
-	(width, y - ROW + PAD)
+	sheets
 }
 
 /// A line through `points`, broken where one is missing; a dot where few
@@ -384,6 +516,35 @@ fn title(name: &str, width: f64) -> (&str, &str) {
 /// The width `s` is laid out at.
 fn text_width(s: &str) -> f64 {
 	s.visible_width() as f64 * CELL
+}
+
+/// The rows' names cut to `width`. Ones that would then read the same keep a
+/// piece of their start and go on with the word they begin to differ in.
+fn names(labels: &[String], width: f64) -> Vec<String> {
+	let cells = (width / CELL).round() as usize;
+	let start = cells / 5;
+	let room = cells.saturating_sub(start + 1);
+	let cut: Vec<String> = labels.iter().map(|l| fit(l, width)).collect();
+	let name = |(i, label): (usize, &String)| {
+		let alike = (0..labels.len()).filter(|&j| j != i && cut[j] == cut[i]);
+		let Some(same) = alike.map(|j| shared(label, &labels[j])).min() else {
+			return cut[i].clone();
+		};
+		let word = label[..same].rfind(' ').map_or(same, |at| at + 1);
+		// A short rest brings more of what is before it along.
+		let from = label[..word]
+			.visible_width()
+			.min(label.visible_width().saturating_sub(room));
+		let rest = fit(label.skip_columns(from).0, room as f64 * CELL);
+		format!("{}…{rest}", label.truncate_width(start).trim_end())
+	};
+	labels.iter().enumerate().map(name).collect()
+}
+
+/// How many bytes `a` and `b` start with in common.
+fn shared(a: &str, b: &str) -> usize {
+	let same = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b);
+	a.floor_char_boundary(same.count())
 }
 
 /// `s`, cut with an ellipsis when it is wider than `width`.

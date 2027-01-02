@@ -112,8 +112,9 @@ when the rows run along dates, steps or sizes. A cell such as `9.3 / 10` or
 `69 s cold` counts by its first number. A table with a before and an after
 column and a unit per row shows how much each row changed, in percent. Tern
 reads the table itself, so no model is asked, and a table whose numbers don't
-compare stays alone. Copy on the reply gives the agent's text without the
-charts.
+compare stays alone. In a pane as narrow as a phone's, the chart is drawn for
+that width: long names stand above their bars, and a large table gets several
+charts. Copy on the reply gives the agent's text without the charts.
 
 In **Claude Code**, **Codex** and local **Antigravity** chats, each subagent
 gets a card above the composer. Click one to follow its tool calls and
