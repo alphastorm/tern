@@ -21,6 +21,10 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 #### omp & agent chats
 
 - Pictures an Antigravity chat had looked at were gone once it was reopened or woke from sleep
