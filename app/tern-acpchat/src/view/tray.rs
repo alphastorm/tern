@@ -257,7 +257,7 @@ fn done_look(finished: &[Observed<'_>], chat: Chat<'_>) -> Node<Msg> {
 			short(plain(agent.activity().trim().lines().next().unwrap_or_default()))
 		};
 		ui::row()
-			.key(agent.tool.id.as_str())
+			.key(tools::key(&agent.tool.id))
 			.role("omp.tray.done.item")
 			.prop("ref", agent.name)
 			.prop("status", "done")
@@ -418,7 +418,7 @@ fn card(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
 	}
 	let (doing, line) = doing(agent);
 	let mut card = ui::col()
-		.key(tool.id.as_str())
+		.key(tools::key(&tool.id))
 		.role("omp.tray.card")
 		.prop("item", "agent")
 		.prop("ref", agent.name)
@@ -899,5 +899,34 @@ mod tests {
 		// It has a panel of its own only while it has a card of its own.
 		assert_eq!(look_at(&t, "a"), None);
 		assert!(look_at(&t, "run").is_some());
+	}
+
+	#[test]
+	fn fixed_tray_keys_do_not_collide_with_child_session_ids() {
+		use tern_sdk::{View, reconcile::Doc};
+
+		let mut t = Transcript::new();
+		let update = json!({"sessionUpdate": "subagent_update", "sessionId": "peek",
+			"description": "Check it", "state": {"state": "running"}});
+		t.apply(serde_json::from_value(update).unwrap(), 1_000, &mut |_, _| None);
+		let chat = Chat { models: &[], model: "", window: None, look: Some("peek") };
+		Doc::from_view(View::new().dock([node(&t, chat, 2_000)]))
+			.expect("the ACP child and its closer look fit in the same frame");
+
+		use ToolStatus::{Done, Running};
+		let t = with_children(&[
+			("done", Running, 0),
+			("more", Done, 6_000),
+			("a", Done, 5_000),
+			("b", Done, 4_000),
+			("c", Done, 3_000),
+			("d", Done, 2_000),
+			("e", Done, 1_000),
+		]);
+		let chat = Chat { look: Some(DONE), ..chat };
+		let tray = node(&t, chat, 9_000);
+		assert_eq!(tray.props()["peek"], DONE);
+		Doc::from_view(View::new().dock([tray]))
+			.expect("the finished card and list can share the frame with reserved child IDs");
 	}
 }
