@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - New Antigravity chats know that they run in Tern and that the `tern` command opens files, reviews and blocks beside them, as omp's do
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
