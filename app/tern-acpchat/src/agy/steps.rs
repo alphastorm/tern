@@ -14,6 +14,7 @@ use serde::{
 use serde_json::{Map, Value, json};
 use stencil_acp::acp;
 
+use super::{Picture, history::PromptPicture};
 use crate::{
 	model::{Block, Entry, Tone, Tool, ToolStatus, Turn, TurnStatus},
 	transcript::{LOOKED_AT_IMAGE, Transcript},
@@ -43,6 +44,8 @@ pub enum Step {
 		/// The pictures that went with it, as in [`Self::Generic`].
 		#[serde(default, rename = "media", deserialize_with = "pictures")]
 		pictures:   Vec<PathBuf>,
+		#[serde(skip)]
+		ready:      Vec<PromptPicture>,
 	},
 	Checkpoint(Checkpoint),
 	Generic {
@@ -52,6 +55,8 @@ pub enum Step {
 		/// until the observer leaves only those it found in the child's folder.
 		#[serde(default, rename = "media", deserialize_with = "pictures")]
 		pictures:   Vec<PathBuf>,
+		#[serde(skip)]
+		ready:      Vec<Picture>,
 		content:    Option<String>,
 		error:      Option<Value>,
 		/// What a finished command exited with.
@@ -514,14 +519,11 @@ impl Transcript {
 					}
 				}
 			},
-			Step::Generic { step_index, status, pictures, content, error, exit_code } => {
+			Step::Generic { step_index, status, content, error, exit_code, .. } => {
 				let id = format!("agy:{step_index}");
 				self.with_tool(&id, |tool| {
 					settle(tool, &status, content.as_deref().unwrap_or(""), error, exit_code);
 				});
-				self
-					.pictures
-					.extend(pictures.into_iter().map(|path| (id.clone(), path)));
 			},
 			Step::ErrorMessage { content, error } => {
 				if let Some(text) = content

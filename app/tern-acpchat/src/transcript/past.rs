@@ -7,17 +7,17 @@
 //! [`Transcript::amend`] adds the results and the compactions that agy doesn't
 //! send.
 
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
 use serde_json::Value;
-use stencil_acp::ext;
+use stencil_acp::{acp, ext};
 use stencil_hash::{HashMap, HashSet};
 
 use super::{Item, Loc, Slot, Transcript, context};
 use crate::{
 	agy::{
 		self, Checkpoint, Step,
-		history::{Kind, Past, Record},
+		history::{Kind, Past, PromptPicture, Record},
 	},
 	model::{
 		Block, Compaction, CompactionStatus, Entry, Notice, Thinking, Tokens, Tone, Tool, ToolStatus,
@@ -135,12 +135,12 @@ impl Transcript {
 			.count();
 		let end = start + replay;
 		let records = Records(&past.records);
-		if replay == 0 || !covers(&past.log, &records, &self.items[start..end]) {
+		let logged = past.log.iter().filter_map(Step::index).max().unwrap_or(0);
+		if replay == 0 || !covers(&past.log, &records, &self.items[start..end], logged) {
 			self.date_replay(&past.records);
 			return Vec::new();
 		}
 		// The next prompt can be on record already, though not in this log.
-		let logged = past.log.iter().filter_map(Step::index).max().unwrap_or(0);
 		let sent_since = past
 			.records
 			.iter()
@@ -186,9 +186,10 @@ impl Transcript {
 
 		let mut launches = Vec::new();
 		let mut asked_at = 0;
+		let mut kept = false;
 		for step in past.log {
 			match step {
-				Step::UserInput { step_index, content, pictures } => {
+				Step::UserInput { step_index, content, ready, .. } => {
 					self.seal(records.between(asked_at, step_index), &observed);
 					asked_at = step_index;
 					let text = prompt(content.as_deref().unwrap_or(""));
@@ -201,10 +202,13 @@ impl Transcript {
 					};
 					user.at = records.created(step_index);
 					let entry = self.next;
+					kept |= !ready.is_empty();
+					user.images += ready.len();
+					for PromptPicture { file, preview } in ready {
+						user.files.push(acp::ContentBlock::Image(file));
+						self.asked.extend(preview.map(|image| (entry, image)));
+					}
 					self.push(Entry::User(user));
-					self
-						.asked
-						.extend(pictures.into_iter().map(|path| (entry, path)));
 				},
 				Step::PlannerResponse {
 					step_index,
@@ -255,7 +259,7 @@ impl Transcript {
 						self.place(tool, None, started);
 					}
 				},
-				Step::Generic { step_index, status, pictures, content, error, exit_code } => {
+				Step::Generic { step_index, status, ready, content, error, exit_code, .. } => {
 					let id = called(&records, step_index);
 					let content = content.unwrap_or_default();
 					let replayed = known.contains(&id);
@@ -281,7 +285,7 @@ impl Transcript {
 					if !replayed {
 						self
 							.pictures
-							.extend(pictures.into_iter().map(|path| (id.clone(), path)));
+							.extend(ready.into_iter().map(|image| (id.clone(), image)));
 					}
 				},
 				Step::SystemMessage { content: Some(text), .. } => {
@@ -347,6 +351,9 @@ impl Transcript {
 			item.rev += 1;
 		}
 		self.items.extend(later);
+		if kept {
+			self.trim_files();
+		}
 		self.time_agents();
 		launches
 	}
@@ -460,20 +467,6 @@ impl Transcript {
 			0 => u64::MAX,
 			at => at,
 		};
-		let mut turns = self
-			.items
-			.iter()
-			.enumerate()
-			.rev()
-			.filter_map(|(entry, item)| match &item.entry {
-				Entry::Turn(turn) if turn.started <= at => Some((entry, turn)),
-				_ => None,
-			})
-			.peekable();
-		let Some(&(last, turn)) = turns.peek() else {
-			return;
-		};
-		let (end, began) = (turn.blocks.len(), turn.started);
 		let after = |block: &Block| match block {
 			Block::Text(_, Some(id)) => said_at(id).is_some_and(|at| at > step),
 			Block::Tool(tool) => records
@@ -482,12 +475,28 @@ impl Transcript {
 				.any(|record| record.index > step && record.call == tool.id),
 			_ => false,
 		};
-		// A turn that was steered is in parts, which began together.
-		let (entry, mut at) = turns
-			.take_while(|(_, turn)| turn.started == began)
-			.filter_map(|(entry, turn)| Some((entry, turn.blocks.iter().position(after)?)))
-			.last()
-			.unwrap_or((last, end));
+		// The parts of a steered turn share a start, but a later steer
+		// bounds the earlier part even if it has no output after the cut.
+		let (mut began, mut placement, mut steered_after) = (None, None, false);
+		for (entry, item) in self.items.iter().enumerate().rev() {
+			match &item.entry {
+				Entry::User(user) => steered_after |= user.at > at,
+				Entry::Turn(turn) if turn.started <= at => {
+					if *began.get_or_insert(turn.started) != turn.started {
+						break;
+					}
+					let block = turn.blocks.iter().position(after);
+					if placement.is_none() || block.is_some() || steered_after {
+						placement = Some((entry, block.unwrap_or(turn.blocks.len())));
+					}
+					steered_after = false;
+				},
+				_ => {},
+			}
+		}
+		let Some((entry, mut at)) = placement else {
+			return;
+		};
 		let Item { entry: Entry::Turn(turn), rev, .. } = &mut self.items[entry] else {
 			return;
 		};
@@ -551,7 +560,10 @@ fn launch(tool: &Tool) -> bool {
 }
 
 /// Whether `log` has every prompt, reply and call among the replayed `items`.
-fn covers(log: &[Step], records: &Records<'_>, items: &[Item]) -> bool {
+fn covers(log: &[Step], records: &Records<'_>, items: &[Item], logged: u64) -> bool {
+	if log.is_empty() || !covers_prompts(log, records, items, logged) {
+		return false;
+	}
 	let (mut replies, mut calls) = (HashSet::default(), HashSet::default());
 	for step in log {
 		if let Step::PlannerResponse { step_index, tool_calls, .. } = step {
@@ -564,27 +576,48 @@ fn covers(log: &[Step], records: &Records<'_>, items: &[Item]) -> bool {
 		.iter()
 		.map(|record| (record.call.as_str(), record.index))
 		.collect();
-	let mut prompts = log
-		.iter()
-		.filter(|step| matches!(step, Step::UserInput { .. }));
 	let said = |id: &Option<String>| id.as_deref().and_then(said_at);
-	!log.is_empty()
-		&& items.iter().all(|item| match &item.entry {
-			Entry::User(_) => prompts.next().is_some(),
-			// The step of a thought is only on its turn, while it is the last
-			// block.
-			Entry::Turn(turn) => {
-				said(&turn.message).is_none_or(|step| replies.contains(&step))
-					&& turn.blocks.iter().all(|block| match block {
-						Block::Text(_, id) => said(id).is_some_and(|step| replies.contains(&step)),
-						Block::Tool(tool) => ran
-							.get(tool.id.as_str())
-							.is_some_and(|step| calls.contains(step)),
-						_ => true,
-					})
-			},
-			_ => true,
+	items.iter().all(|item| match &item.entry {
+		// The step of a thought is only on its turn, while it is the last
+		// block.
+		Entry::Turn(turn) => {
+			said(&turn.message).is_none_or(|step| replies.contains(&step))
+				&& turn.blocks.iter().all(|block| match block {
+					Block::Text(_, id) => said(id).is_some_and(|step| replies.contains(&step)),
+					Block::Tool(tool) => ran
+						.get(tool.id.as_str())
+						.is_some_and(|step| calls.contains(step)),
+					_ => true,
+				})
+		},
+		_ => true,
+	})
+}
+
+/// Whether `log` has every prompt that agy stored up to its last step, and
+/// not fewer than the replay has cards: one may join several. Their texts are
+/// no proof, for agy's log drops what doesn't print.
+fn covers_prompts(log: &[Step], records: &Records<'_>, items: &[Item], logged: u64) -> bool {
+	let prompts: Vec<u64> = log
+		.iter()
+		.filter_map(|step| match step {
+			Step::UserInput { step_index, .. } => Some(*step_index),
+			_ => None,
 		})
+		.collect();
+	let cards = items
+		.iter()
+		.filter(|item| matches!(item.entry, Entry::User(_)));
+	let stored = records
+		.0
+		.iter()
+		.take_while(|record| record.index <= logged)
+		.filter(|record| record.kind == Kind::Prompt);
+	prompts.is_sorted()
+		&& cards.count() <= prompts.len()
+		&& stored
+			.into_iter()
+			.all(|record| prompts.binary_search(&record.index).is_ok())
 }
 
 /// What the user wrote, out of what agy logs of a prompt.
@@ -598,33 +631,71 @@ fn prompt(content: &str) -> &str {
 	context::split(sent).map_or(sent, |(_, text)| text)
 }
 
-/// The replayed prompt that agy logged as `text`. A replay doesn't say where a
-/// prompt without an answer ends, so that the next one follows in the same
-/// entry; its files aren't in the text, but named there as `@[path]`.
-fn replayed_prompt(asked: &mut VecDeque<User>, text: &str) -> User {
-	let (mut bare, mut files) = (String::new(), 0);
+/// What follows the logged prompt `text` in a replay card, `None` when the
+/// card doesn't start with it. Only what prints counts: agy's log drops the
+/// rest, such as the symbols of a pasted shell prompt.
+fn after_prompt<'a>(replay: &'a str, text: &str) -> Option<&'a str> {
+	let counts = |c: &char| {
+		!c.is_whitespace()
+			&& !c.is_control()
+			&& !matches!(
+				c,
+				'\u{ad}'
+					| '\u{200b}'..='\u{200f}'
+					| '\u{202a}'..='\u{202e}'
+					| '\u{2060}'..='\u{206f}'
+					| '\u{e000}'..='\u{f8ff}'
+					| '\u{feff}' | '\u{e0000}'..='\u{10ffff}'
+			)
+	};
+	let mut rest = replay;
+	for wanted in text.chars().filter(counts) {
+		let (at, found) = rest.char_indices().find(|(_, c)| counts(c))?;
+		if found != wanted {
+			return None;
+		}
+		rest = &rest[at + found.len_utf8()..];
+	}
+	Some(if rest.contains(|c| counts(&c)) {
+		rest
+	} else {
+		""
+	})
+}
+
+/// Files in a logged prompt are named in the text as `@[path]`.
+fn without_files(text: &str) -> (Cow<'_, str>, usize) {
+	let (mut bare, mut files) = (None, 0);
 	let mut rest = text;
 	while let Some((before, name)) = rest.split_once("@[")
 		&& let Some((_, after)) = name.split_once(']')
 	{
-		bare.push_str(before);
+		bare.get_or_insert_with(String::new).push_str(before);
 		files += 1;
 		rest = after;
 	}
-	bare.push_str(rest);
+	let bare = bare.map_or(Cow::Borrowed(text), |mut bare| {
+		bare.push_str(rest);
+		Cow::Owned(bare)
+	});
+	(bare, files)
+}
+
+/// Take the part of a replay card that belongs to the logged prompt.
+fn replayed_prompt(asked: &mut VecDeque<User>, text: &str) -> User {
 	let Some(user) = asked.front_mut() else {
 		return User::new(text.to_owned(), 0, 0);
 	};
-	if user.text.trim() == bare.trim() {
-		return asked
-			.pop_front()
-			.unwrap_or_else(|| User::new(text.to_owned(), 0, 0));
-	}
-	let Some(next) = user.text.strip_prefix(bare.as_str()).map(str::to_owned) else {
+	let (bare, files) = without_files(text);
+	let Some(next) = after_prompt(&user.text, text).or_else(|| after_prompt(&user.text, &bare))
+	else {
 		return User::new(text.to_owned(), 0, 0);
 	};
-	user.text = next;
-	let mut first = User::new(bare, 0, 0);
+	if next.is_empty() {
+		return asked.pop_front().expect("the matched prompt");
+	}
+	let next = user.text.split_off(user.text.len() - next.len());
+	let mut first = User::new(std::mem::replace(&mut user.text, next), 0, 0);
 	first.attachments = user
 		.attachments
 		.drain(..files.min(user.attachments.len()))

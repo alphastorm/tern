@@ -192,21 +192,49 @@ fn lines(t: &Transcript) -> Vec<String> {
 /// without the results of some tools, and with a prompt that got no answer
 /// (`/compact`) run into the next one.
 #[test]
-fn a_reopened_chat_gets_back_what_agys_replay_leaves_out() {
+fn a_prompt_with_characters_that_agys_log_drops_is_still_the_same() {
+	// Two prompts without an answer in between come as one card.
 	let mut t = replay([
-		asked("first"),
-		replied(6, "Done."),
-		asked("/compact"),
-		asked("second"),
-		json!({"sessionUpdate": "tool_call", "toolCallId": "ls", "name": "run_command", "title": "ls",
+		asked("\u{e0b2} ~/work \u{e0b0} make\u{200b} it"),
+		asked("and test it"),
+		replied(2, "Done."),
+	]);
+	t.restore(
+		past(
+			vec![at(0, Kind::Prompt), at(1, Kind::Prompt), at(2, Kind::Reply)],
+			json!([
+				wrote(0, " ~/work  make it"),
+				wrote(1, "and test it"),
+				planned(2, "I run it.", "Done.", json!([])),
+			]),
+		),
+		CHAT,
+	);
+	assert_eq!(lines(&t), [
+		"> \u{e0b2} ~/work \u{e0b0} make\u{200b} it",
+		"> and test it",
+		"(I run it.)",
+		"Done."
+	]);
+}
+
+#[test]
+fn a_reopened_chat_gets_back_what_agys_replay_leaves_out() {
+	let replayed = || {
+		replay([
+			asked("first"),
+			replied(6, "Done."),
+			asked("/compact"),
+			asked("second"),
+			json!({"sessionUpdate": "tool_call", "toolCallId": "ls", "name": "run_command", "title": "ls",
 			"kind": "execute", "status": "completed",
 			"content": [{"type": "content", "content": {"type": "text", "text": "as agy sent it"}}]}),
-		replied(12, "Two."),
-	]);
-	assert_eq!(lines(&t)[2], "> /compactsecond");
+			replied(12, "Two."),
+		])
+	};
 	let steps = json!([{"name": "update_steps",
 		"args": {"steps": [{"title": "a", "status": "done"}, {"title": "b", "status": "pending"}]}}]);
-	let launches = t.restore(
+	let log = || {
 		past(
 			vec![
 				at(0, Kind::Prompt),
@@ -231,7 +259,7 @@ fn a_reopened_chat_gets_back_what_agys_replay_leaves_out() {
 				returned(2, "DONE", "Found it."),
 				returned(3, "DONE", "Created the following subagent: {}"),
 				{"type": "CHECKPOINT", "step_index": 4, "content": "for the model"},
-				planned(5, "", "", steps),
+				planned(5, "", "", steps.clone()),
 				planned(6, "", "Done.", json!([])),
 				wrote(7, "/compact"),
 				{"type": "CHECKPOINT", "step_index": 8, "content": "for the model"},
@@ -240,9 +268,26 @@ fn a_reopened_chat_gets_back_what_agys_replay_leaves_out() {
 				returned(11, "DONE", "as agy logged it"),
 				planned(12, "", "Two.", json!([])),
 			]),
-		),
-		CHAT,
-	);
+		)
+	};
+	let mut t = replayed();
+	let before = lines(&t);
+	assert_eq!(before[2], "> /compactsecond");
+	let mut gap = log();
+	gap.log.retain(|step| step.index() != Some(7));
+	t.restore(gap, CHAT);
+	assert_eq!(lines(&t), before, "the checkpoint has lost its prompt");
+
+	let mut joined = log();
+	joined.log.retain(|step| step.index() != Some(7));
+	let both = joined.log.iter_mut().find(|step| step.index() == Some(9));
+	*both.unwrap() = serde_json::from_value(wrote(9, "/compactsecond")).unwrap();
+	let mut t = replayed();
+	t.restore(joined, CHAT);
+	assert_eq!(lines(&t), before, "a text that fits doesn't stand in for a step");
+
+	let mut t = replayed();
+	let launches = t.restore(log(), CHAT);
 	assert_eq!(lines(&t), [
 		"> first",
 		"(Where is it?)",
@@ -492,22 +537,40 @@ fn a_restored_prompt_is_only_what_the_user_wrote() {
 
 #[test]
 fn a_reopened_chat_shows_the_pictures_that_went_with_a_prompt() {
-	let dir = tempfile::tempdir().expect("a folder");
-	let paths = ["a.png", "b.png"].map(|name| dir.path().join(name));
+	use crate::agy::history::{
+		replayed,
+		tests::{SESSION, store},
+	};
+
+	let home = tempfile::tempdir().expect("home");
+	store(home.path());
+	let brain = home
+		.path()
+		.join(".gemini/antigravity-cli/brain")
+		.join(SESSION);
+	let logs = brain.join(".system_generated/logs");
+	std::fs::create_dir_all(&logs).expect("agy's logs");
+	let paths = ["a.png", "b.png"].map(|name| brain.join(name));
 	for path in &paths {
 		std::fs::write(path, pixel()).expect("a picture");
 	}
-	let mut prompt = wrote(0, "look");
-	prompt["media"] =
-		json!(paths.map(|path| json!({"mime_type": "image/png", "uri": path.to_str()})));
-	let mut t = replay([asked("look"), replied(1, "Nice.")]);
-	t.restore(
-		past(
-			vec![at(0, Kind::Prompt), at(1, Kind::Reply)],
-			json!([prompt, planned(1, "", "Nice.", json!([]))]),
-		),
-		CHAT,
+	let mut prompt = wrote(2, "look");
+	prompt["media"] = json!(
+		paths
+			.each_ref()
+			.map(|path| json!({"mime_type": "image/png", "uri": path}))
 	);
+	let reply = planned(3, "", "Nice.", json!([]));
+	std::fs::write(logs.join("transcript_full.jsonl"), format!("{prompt}\n{reply}\n")).unwrap();
+	let read = replayed(home.path(), SESSION, stencil_thread::Wake::Noop)
+		.expect("the worker")
+		.recv_timeout(std::time::Duration::from_secs(5))
+		.expect("the history");
+	for path in &paths {
+		std::fs::remove_file(path).expect("the worker has the pictures");
+	}
+	let mut t = replay([asked("look"), replied(3, "Nice.")]);
+	t.restore(read, SESSION);
 	let mut sent = 0;
 	while t.show_pictures(&mut |_, _| {
 		sent += 1;
@@ -577,6 +640,24 @@ fn a_compaction_stays_before_what_a_steered_turn_did_after_it() {
 	let log = json!([checkpoint(3, "for the model"), planned(4, "", "Two.", json!([]))]);
 	t.amend(past(vec![at(3, Kind::Other), at(4, Kind::Reply)], log), CHAT);
 	assert_eq!(lines(&t), ["> go", "One.", "compacted", "Two.", "> more", "Three."]);
+}
+
+#[test]
+fn a_compaction_stays_above_a_later_steer_without_output_in_between() {
+	for (step, expected) in [
+		(4, ["> go", "One.", "compacted", "> more", "Two."]),
+		(6, ["> go", "One.", "> more", "compacted", "Two."]),
+	] {
+		let mut t = Transcript::new();
+		t.submit("go", 0, 1_000);
+		apply(&mut t, replied(2, "One."), 2_100);
+		t.steer_user(User::new("more".into(), 0, 5_000));
+		apply(&mut t, replied(7, "Two."), 7_100);
+		t.end_turn(End::Response(json!({"stopReason": "end_turn"})), 8_000);
+		let log = json!([checkpoint(step, "for the model")]);
+		t.amend(past(vec![at(step, Kind::Other)], log), CHAT);
+		assert_eq!(lines(&t), expected);
+	}
 }
 
 /// agy's log of a compaction at `index` that read 439k tokens.
