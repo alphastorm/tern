@@ -221,18 +221,20 @@ pub enum ChildPart<'a> {
 #[derive(Clone, Copy)]
 pub struct Observed<'a> {
 	/// Unique label used by the tray and the phone's agent switcher.
-	pub name:   &'a str,
+	pub name:       &'a str,
 	/// Launch card, showing the child's lifetime rather than the spawn duration.
-	pub tool:   &'a Tool,
+	pub tool:       &'a Tool,
 	/// The child's assignment.
-	pub prompt: &'a str,
+	pub assignment: &'a str,
+	/// The header prompt, omitted when the native transcript carries it.
+	pub prompt:     &'a str,
 	/// Its visible conversation, never submitted to the parent.
-	pub log:    &'a Log,
+	pub log:        &'a Log,
 	/// Where the child view looks up parent calls and messages.
-	pub parent: &'a Transcript,
+	pub parent:     &'a Transcript,
 	/// The revision of the turn containing the launch and all nested calls.
-	pub rev:    u64,
-	session:    &'a str,
+	pub rev:        u64,
+	session:        &'a str,
 }
 
 impl<'a> Observed<'a> {
@@ -380,7 +382,7 @@ impl<'a> Observed<'a> {
 				Some(
 					ChildPart::Reply(text) | ChildPart::Prompt(text) | ChildPart::Thought { text, .. },
 				) => text,
-				None => self.prompt,
+				None => self.assignment,
 			};
 		};
 		for item in log.items.iter().rev() {
@@ -404,7 +406,7 @@ impl<'a> Observed<'a> {
 				_ => {},
 			}
 		}
-		self.prompt
+		self.assignment
 	}
 }
 
@@ -738,9 +740,8 @@ impl Transcript {
 	pub(crate) fn observed(&self) -> impl Iterator<Item = Observed<'_>> {
 		self.agents.iter().filter_map(|a| {
 			let tool = self.tool(&a.call)?;
-			let prompt = match &a.log {
+			let assignment = match &a.log {
 				Log::Local(_) => a.task.as_str(),
-				Log::Native(_) if a.prompted => "",
 				Log::Native(_) => tool
 					.raw_input
 					.as_ref()
@@ -751,7 +752,12 @@ impl Transcript {
 			Some(Observed {
 				name: a.label(),
 				tool,
-				prompt,
+				assignment,
+				prompt: if a.prompted && matches!(&a.log, Log::Native(_)) {
+					""
+				} else {
+					assignment
+				},
 				log: &a.log,
 				parent: self,
 				rev: self.items[self.tools[&a.call].entry].rev,

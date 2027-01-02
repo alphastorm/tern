@@ -192,7 +192,7 @@ fn look(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
 		.role(PEEK)
 		.prop("ref", agent.name)
 		.child(head);
-	let task = plain(agent.prompt.trim().lines().next().unwrap_or_default());
+	let task = plain(agent.assignment.trim().lines().next().unwrap_or_default());
 	if !task.is_empty() {
 		panel = panel.child(
 			ui::text(short(task))
@@ -431,7 +431,7 @@ fn card(agent: Observed<'_>, chat: Chat<'_>, now: u64) -> Node<Msg> {
 		.aria(format!("{}, {status}, {line}", agent.name))
 		.child(head)
 		.child(doing);
-	if count == 0 && agent.prompt.trim().is_empty() {
+	if count == 0 && agent.assignment.trim().is_empty() {
 		card = card.prop("look", false);
 	}
 	let (model, stats) = runs_on(agent, chat);
@@ -940,5 +940,48 @@ mod tests {
 		assert_eq!(tray.props()["peek"], DONE);
 		Doc::from_view(View::new().dock([tray]))
 			.expect("the finished card and list can share the frame with reserved child IDs");
+	}
+
+	#[test]
+	fn a_relayed_assignment_enables_the_look_and_appears_once_in_the_transcript() {
+		use std::path::Path;
+
+		let mut t = Transcript::new();
+		for update in [
+			json!({"sessionUpdate": "subagent_update", "sessionId": "child",
+				"title": "Review", "description": "Check it"}),
+			json!({"sessionUpdate": "session_message", "messageId": "task",
+				"senderSessionId": "parent", "recipientSessionId": "child",
+				"content": [{"type":"text", "text":"Check the parser"}]}),
+		] {
+			t.apply(serde_json::from_value(update).unwrap(), 1_000, &mut |_, _| None);
+		}
+		let agent = t.observed().next().unwrap();
+		let chat = Chat { models: &[], model: "", window: None, look: None };
+		assert_ne!(card(agent, chat, 2_000).props().get("look"), Some(&Value::Bool(false)));
+		assert_eq!(look_at(&t, "Review").unwrap()[1], "Check the parser");
+
+		let read = json!({"sessionUpdate": "tool_call", "toolCallId": "read",
+			"kind": "read", "title": "parser.rs", "status": "completed"});
+		t.apply_thread("child", serde_json::from_value(read).unwrap(), 1_100, &mut |_, _| None);
+		assert_eq!(look_at(&t, "Review").unwrap()[1], "Check the parser");
+
+		let agent = t.observed().next().unwrap();
+		let cx = super::super::Context {
+			cwd:      Path::new("/work"),
+			now:      2_000,
+			terminal: &|_| None,
+			name:     "Agent",
+			version:  "",
+			logo:     None,
+		};
+		let thread = super::super::Main::child(agent).child_nodes(agent, &cx);
+		let prompts: Vec<_> = thread
+			.child_nodes()
+			.iter()
+			.filter(|node| node.props()["role"] == "omp.user")
+			.map(|node| node.child_nodes()[0].props()["text"].as_str().unwrap())
+			.collect();
+		assert_eq!(prompts, ["Check the parser"]);
 	}
 }
